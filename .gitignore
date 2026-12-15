@@ -1,0 +1,7 @@
+/target/
+/ref/
+*.mbn
+*.elf
+*.bin
+*.log
+/some-ai-shit/

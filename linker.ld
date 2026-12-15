@@ -1,0 +1,54 @@
+OUTPUT_FORMAT("elf32-littlehexagon")
+OUTPUT_ARCH(hexagon)
+ENTRY(_start)
+
+PHDRS
+{
+    text PT_LOAD FLAGS(5); /* R E */
+    data PT_LOAD FLAGS(6); /* R W */
+    kernels PT_LOAD FLAGS(5); /* R E */
+    npusr PT_LOAD FLAGS(5); /* R E */
+    npusr_data PT_LOAD FLAGS(6); /* R W */
+}
+
+SECTIONS
+{
+    . = 0x8b900000;
+    .text : ALIGN(0x1000) {
+        *(.text.boot)
+        *(EXCLUDE_FILE(*libnpusr_bare.a *npusr_bare.o *hmx_ops.o) .text*)
+        *(EXCLUDE_FILE(*libnpusr_bare.a *npusr_bare.o *hmx_ops.o) .rodata*)
+    } :text
+    ASSERT(SIZEOF(.text) <= 0x4000, ".text exceeds mapped 16 KB page")
+
+    . = 0x8b904000;
+    .data : ALIGN(0x1000) {
+        *(EXCLUDE_FILE(*libnpusr_bare.a *npusr_bare.o *hmx_ops.o) .data*)
+        . = . + 0x1000;
+    } :data
+
+    . = 0x8b908000;
+    .kernels : ALIGN(0x1000) { *(.kernels) } :kernels
+    ASSERT(SIZEOF(.kernels) <= 0x8000, "HVX code exceeds mapped 32 KB pages")
+
+    . = 0x8b930000;
+    .npusr : ALIGN(0x1000) {
+        *npusr_bare.o(.text* .rodata*)
+        *hmx_ops.o(.text* .rodata*)
+    } :npusr
+    ASSERT(SIZEOF(.npusr) <= 0x20000, "npusr code exceeds mapped 128 KB pages")
+
+    . = 0x8b950000;
+    .npusr_data : ALIGN(0x1000) {
+        __npusr_bss_start = .;
+        *(.data* .sdata* .bss* .sbss* COMMON)
+        __npusr_bss_end = .;
+    } :npusr_data
+    ASSERT(SIZEOF(.npusr_data) <= 0x10000, "npusr data/bss exceeds mapped 64 KB page")
+
+    /DISCARD/ : {
+        *(.comment)
+        *(.note*)
+        *(.eh_frame*)
+    }
+}

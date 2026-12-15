@@ -1,0 +1,43 @@
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -19220,7 +19220,10 @@
+ extern void ik_npu_mul_mat_unpack_out(struct ggml_tensor *dst, int ith, int nth);
+ static int ik_npu_last_err = 0;
+ extern int  open_cdsp_can_mul_mat(const struct ggml_tensor *src0, const struct ggml_tensor *src1, const struct ggml_tensor *dst);
+-extern int  open_cdsp_mul_mat_run(const struct ggml_tensor *src0, const struct ggml_tensor *src1, struct ggml_tensor *dst);
++extern int  open_cdsp_mul_mat_start(const struct ggml_tensor *src0, const struct ggml_tensor *src1, struct ggml_tensor *dst, int nth);
++extern void open_cdsp_unpack_worker(int ith, int nth);
++extern void open_cdsp_unpack_done(void);
++extern int  open_cdsp_shared_gate(struct ggml_tensor *dst);
+ static int  open_cdsp_last_err = 0;
+ extern int  open_cdsp_can_mul_mat_id(const struct ggml_tensor *src0, const struct ggml_tensor *src1, const struct ggml_tensor *ids, const struct ggml_tensor *dst);
+ extern int  open_cdsp_mul_mat_id_run(const struct ggml_tensor *src0, const struct ggml_tensor *src1, const struct ggml_tensor *ids, struct ggml_tensor *dst);
+@@ -19267,8 +19270,14 @@
+     GGML_ASSERT(nb0 == sizeof(float));
+ 
+     if (open_cdsp_can_mul_mat(src0, src1, dst)) {
+-        if (ith == 0) open_cdsp_last_err = open_cdsp_mul_mat_run(src0, src1, dst);
++        if (ith == 0) open_cdsp_last_err = open_cdsp_mul_mat_start(src0, src1, dst, nth);
+         ggml_barrier(params->shared);
++        if (open_cdsp_last_err == 1) {
++            open_cdsp_unpack_worker(ith, nth);
++            ggml_barrier(params->shared);
++            if (ith == 0) open_cdsp_unpack_done();
++            return node_n;
++        }
+         if (open_cdsp_last_err == 0) {
+             return node_n;
+         }
+@@ -20135,6 +20144,12 @@
+     const int ith = params->ith;
+     const int nth = params->nth;
+ 
++    if (ne11 == 1 && open_cdsp_can_mul_mat(src0_1, src1, dst)) {
++        if (ith == 0) open_cdsp_last_err = open_cdsp_shared_gate(dst);
++        ggml_barrier(params->shared);
++        if (open_cdsp_last_err == 0) return;
++    }
++
+     const enum ggml_type type = src0->type;
+ 
+     enum ggml_type    const vec_dot_type    = type_traits[type].vec_dot_type;

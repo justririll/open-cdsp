@@ -1,0 +1,14 @@
+[build]
+target = "hexagon-unknown-none-elf"
+
+[target.hexagon-unknown-none-elf]
+linker = "hexagon-clang"
+rustflags = [
+    "-C", "target-cpu=hexagonv73",
+    "-C", "target-feature=+hvxv73,+hvx-length128b",
+    "-C", "link-arg=-mv73",
+    "-C", "link-arg=-mhvx",
+    "-C", "link-arg=-nostdlib",
+    "-C", "link-arg=-nostartfiles",
+    "-C", "link-arg=-Tlinker.ld",
+]

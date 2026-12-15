@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Live Hexagon V73 NPU monitor for open-cdsp (/sys/class/misc/open-cdsp/stats)."""
+import argparse
+import glob
+import json
+import os
+import sys
+import time
+
+STATS_PATH = "/sys/class/misc/open-cdsp/stats"
+SPARK = "▁▂▃▄▅▆▇█"
+
+
+def read_stats():
+    try:
+        raw = open(STATS_PATH).read().strip()
+    except OSError:
+        return None
+    out = {}
+    for tok in raw.split():
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            out[k] = int(v)
+    return out
+
+
+def read_nsp_temps():
+    temps = []
+    for p in sorted(glob.glob("/sys/class/thermal/thermal_zone*/type")):
+        try:
+            name = open(p).read().strip()
+            if "nsp" in name.lower():
+                t = int(open(os.path.join(os.path.dirname(p), "temp")).read().strip())
+                temps.append((name, t / 1000.0))
+        except OSError:
+            pass
+    return temps
+
+
+def bar(pct, width=32):
+    pct = max(0.0, min(100.0, pct))
+    filled = int(round(pct / 100.0 * width))
+    color = "\033[32m" if pct < 60 else ("\033[33m" if pct < 85 else "\033[31m")
+    return f"{color}{'█' * filled}\033[90m{'░' * (width - filled)}\033[0m"
+
+
+def sparkline(vals):
+    if not vals:
+        return ""
+    return "".join(SPARK[min(7, max(0, int(v / 100.0 * 7.99)))] for v in vals)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Live Hexagon V73 NPU monitor (open-cdsp)")
+    ap.add_argument("-i", "--interval", type=float, default=0.5, help="Refresh interval in seconds")
+    ap.add_argument("--once", action="store_true", help="Print one sample and exit")
+    ap.add_argument("--json", action="store_true", help="Emit JSON lines (for status bars)")
+    args = ap.parse_args()
+
+    prev = read_stats()
+    prev_t = time.monotonic()
+    hist = []
+    peak_gbs = 0.0
+
+    if not args.json and not args.once:
+        sys.stdout.write("\033[?25l")
+    try:
+        while True:
+            time.sleep(args.interval)
+            now_t = time.monotonic()
+            cur = read_stats()
+            dt = max(1e-6, now_t - prev_t)
+            temps = read_nsp_temps()
+            max_temp = max((t for _, t in temps), default=0.0)
+
+            if cur is None:
+                if args.json:
+                    print(json.dumps({"online": False, "temp_c": round(max_temp, 1)}), flush=True)
+                else:
+                    msg = f"Hexagon V73 NPU: offline (open-cdsp not loaded)  NSP temp: {max_temp:.1f}°C"
+                    if args.once:
+                        print(msg)
+                        return
+                    sys.stdout.write("\033[H\033[J" + msg + "\n")
+                    sys.stdout.flush()
+                prev, prev_t = None, now_t
+                if args.once:
+                    return
+                continue
+
+            if prev is None:
+                prev = cur
+            d_busy = max(0, cur["busy_ns"] - prev["busy_ns"])
+            d_bytes = max(0, cur["bytes"] - prev["bytes"])
+            d_jobs = max(0, cur["jobs"] - prev["jobs"])
+            d_cyc = max(0, cur["cycles"] - prev["cycles"])
+
+            util = min(100.0, (d_busy / (dt * 1e9)) * 100.0)
+            gbs = d_bytes / (dt * 1e9)
+            peak_gbs = max(peak_gbs, gbs)
+            jobs_s = d_jobs / dt
+            gcyc_s = d_cyc / (dt * 1e9)
+            hist = (hist + [util])[-40:]
+
+            if args.json:
+                print(json.dumps({
+                    "online": True,
+                    "util_pct": round(util, 1),
+                    "bw_gbs": round(gbs, 2),
+                    "freq_mhz": cur["freq_mhz"],
+                    "hmx": bool(cur["hmx"]),
+                    "mem_mb": cur["mem_mb"],
+                    "clients": cur["clients"],
+                    "jobs_s": round(jobs_s, 1),
+                    "temp_c": round(max_temp, 1),
+                }), flush=True)
+            else:
+                temp_str = "  ".join(f"{n}:{t:.1f}°C" for n, t in temps[:3]) or "n/a"
+                lines = [
+                    f"\033[1;36mHexagon V73 NPU (open-cdsp)\033[0m  "
+                    f"Q6: \033[1m{cur['freq_mhz']} MHz\033[0m  "
+                    f"HMX: {'\033[32mON\033[0m' if cur['hmx'] else '\033[90mOFF\033[0m'}  "
+                    f"Clients: {cur['clients']}",
+                    f"Util:   [{bar(util)}] \033[1m{util:5.1f}%\033[0m",
+                    f"DDR BW: \033[1m{gbs:5.2f} GB/s\033[0m (peak {peak_gbs:.2f} GB/s)   "
+                    f"SMMU: \033[1m{cur['mem_mb']} MB\033[0m",
+                    f"Jobs:   {jobs_s:7.0f}/s   Active: {gcyc_s:.2f} Gcyc/s   Temp: {temp_str}",
+                    f"Hist:   \033[36m{sparkline(hist)}\033[0m",
+                ]
+                if args.once:
+                    print("\n".join(lines))
+                    return
+                sys.stdout.write("\033[H\033[J" + "\n".join(lines) + "\n")
+                sys.stdout.flush()
+
+            prev, prev_t = cur, now_t
+            if args.once:
+                return
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if not args.json and not args.once:
+            sys.stdout.write("\033[?25h\n")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+RPROC="/sys/class/remoteproc/remoteproc1"
+OPEN_FW="${OPEN_CDSP_FW:-qcom/x1e80100/open-cdsp.mbn}"
+STOCK_FW="${OPEN_CDSP_STOCK_FW:-qcom/x1e80100/ASUSTeK/vivobook-s15/qccdsp8380.mbn}"
+SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+DEFAULT_KMOD="$SCRIPT_DIR/../driver/open_cdsp.ko"
+[[ -f "$DEFAULT_KMOD" ]] || DEFAULT_KMOD="/lib/modules/$(uname -r)/extra/open_cdsp.ko"
+KMOD="${OPEN_CDSP_KMOD:-$DEFAULT_KMOD}"
+BUS_TOOL="$SCRIPT_DIR/open-cdsp-bus"
+BUS_MHZ="${OPEN_CDSP_BUS_MHZ:-1066}"
+restore_stock=0
+restore_bus=0
+restart_rpc=0
+loaded=0
+LLAMA_LIB="${OPEN_CDSP_LLAMA_LIB:-}"
+
+rproc_stop() {
+    local st
+    st="$(cat "$RPROC/state")"
+    if [[ "$st" != "offline" ]]; then
+        echo stop > "$RPROC/state"
+        sleep 0.2
+    fi
+}
+
+cmd_start() {
+    if systemctl is-active --quiet cdsprpcd; then restart_rpc=1; fi
+    systemctl stop cdsprpcd
+    sleep 20
+    restore_stock=1
+    rproc_stop
+    if [[ ! -e /dev/open-cdsp ]]; then
+        insmod "$KMOD"
+        loaded=1
+    fi
+    if [[ -e /sys/module/open_cdsp/parameters/draining ]]; then
+        echo N > /sys/module/open_cdsp/parameters/draining
+    fi
+    echo "$OPEN_FW" > "$RPROC/firmware"
+    echo start > "$RPROC/state"
+    sleep 1
+    echo "open-cdsp started ($(cat "$RPROC/state"), fw=$(cat "$RPROC/firmware"))"
+}
+
+# Close admission before checking the reference count. A mapping keeps the
+# module alive even when its application has already closed the original fd.
+drain_clients() {
+    local param=/sys/module/open_cdsp/parameters/draining
+    [[ -e "$param" ]] || return 0
+    echo Y > "$param"
+    if (( $(cat /sys/module/open_cdsp/refcnt) > 0 )); then
+        echo "Waiting for other OpenCDSP clients to finish" >&2
+        while (( $(cat /sys/module/open_cdsp/refcnt) > 0 )); do sleep 0.25; done
+    fi
+}
+
+cmd_stop() {
+    local bus_rc=0
+    if (( restore_bus )); then "$BUS_TOOL" 980 || bus_rc=1; fi
+    drain_clients
+    rproc_stop
+    echo "$STOCK_FW" > "$RPROC/firmware"
+    echo start > "$RPROC/state"
+    sleep 0.5
+    if (( loaded )); then rmmod open_cdsp; fi
+    if (( restart_rpc )); then
+        systemctl start cdsprpcd
+    else
+        systemctl stop cdsprpcd
+    fi
+    echo "restored stock CDSP ($(cat "$RPROC/state"), fw=$(cat "$RPROC/firmware"))"
+    return "$bus_rc"
+}
+
+cmd_status() {
+    echo "remoteproc1 state   : $(cat "$RPROC/state")"
+    echo "remoteproc1 firmware: $(cat "$RPROC/firmware")"
+    echo "open_cdsp module    : $(lsmod | awk '/^open_cdsp /{print "loaded (ref="$3")"} END{if(NR==0)print "not loaded"}')"
+    echo "cdsprpcd service    : $(systemctl is-active cdsprpcd 2>/dev/null || true)"
+}
+
+cleanup_run() {
+    local rc=$?
+    trap - EXIT
+    trap '' INT TERM HUP
+    if (( restore_stock )); then
+        cmd_stop
+    elif (( restart_rpc )); then
+        systemctl start cdsprpcd
+    fi
+    exit "$rc"
+}
+
+# A join never changes firmware, power policy or clocks. Hold an open file
+# while the invoked program starts so the original launcher cannot unload it.
+cmd_join() {
+    local lease
+    [[ $# -gt 0 && -e /sys/module/open_cdsp/parameters/draining &&
+       "$(cat "$RPROC/state")" == running && "$(cat "$RPROC/firmware")" != "$STOCK_FW" ]] ||
+        { echo "No running multi-client OpenCDSP session" >&2; exit 1; }
+    exec {lease}<>/dev/open-cdsp
+    (
+        exec {lease}>&-
+        export OPEN_CDSP=1 OPEN_CDSP_API=1
+        exec "$@"
+    )
+}
+
+cmd_run() {
+    if [[ $# -lt 1 ]]; then
+        echo "Usage: open-cdsp-ctl run <command> [args...]" >&2
+        exit 2
+    fi
+    [[ "$BUS_MHZ" == 980 || "$BUS_MHZ" == 1066 ]] || { echo "Expected 980 or 1066 MHz" >&2; exit 2; }
+    if [[ "$BUS_MHZ" == 1066 && ! -x "$BUS_TOOL" ]]; then
+        echo "Missing $BUS_TOOL" >&2
+        exit 1
+    fi
+    [[ "$(cat "$RPROC/firmware")" == "$STOCK_FW" && "$(cat "$RPROC/state")" == running && ! -d /sys/module/open_cdsp ]] ||
+        { echo "Expected stock CDSP with no open_cdsp driver loaded" >&2; exit 1; }
+    for unit in qwen4-cpu-tuned llama-npu llama-ru-yandex llama-ru-giga npufgd; do
+        if systemctl is-active --quiet "$unit"; then
+            echo "Active NPU service: $unit" >&2
+            exit 1
+        fi
+    done
+    trap cleanup_run EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM HUP
+    cmd_start
+    if [[ "$BUS_MHZ" == 1066 ]]; then
+        restore_bus=1
+        "$BUS_TOOL" 1066
+    fi
+    OPEN_CDSP=1 OPEN_CDSP_PLL="${OPEN_CDSP_PLL:-0x44}" \
+        LD_LIBRARY_PATH="${LLAMA_LIB}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        "$@"
+}
+
+if [[ "${1:-}" == run || "${1:-}" == start || "${1:-}" == stop ]]; then
+    exec 9>/run/open-cdsp-ctl.lock
+    flock -n 9 || { echo "Another CDSP operation is active" >&2; exit 1; }
+fi
+
+case "${1:-}" in
+    start)  cmd_start ;;
+    stop)   restart_rpc=1; cmd_stop ;;
+    status) cmd_status ;;
+    join)   shift; cmd_join "$@" ;;
+    run)    shift; cmd_run "$@" ;;
+    *)
+        echo "Usage: open-cdsp-ctl {start|stop|status|join <cmd...>|run <cmd...>}" >&2
+        exit 2
+        ;;
+esac

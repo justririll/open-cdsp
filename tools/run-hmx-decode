@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Run a patched ik_llama client with the matching project firmware and module.
+set -euo pipefail
+repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
+if (( $# == 0 )); then
+    echo "Usage: sudo tools/run-hmx-decode <command> [args...]" >&2
+    exit 2
+fi
+fw="$repo/target/hexagon-unknown-none-elf/release/open-cdsp"
+hook="$repo/target/ik-hook"
+export OPEN_CDSP_API=1 OPEN_CDSP_HMX=1
+export OPEN_CDSP_HMX_DECODE="${OPEN_CDSP_HMX_DECODE:-1}"
+export OPEN_CDSP_CACHE_MB="${OPEN_CDSP_CACHE_MB:-6144}"
+export OPEN_CDSP_BUS_MHZ="${OPEN_CDSP_BUS_MHZ:-980}"
+export OPEN_CDSP_KMOD="$repo/driver/open_cdsp.ko"
+[[ -s $fw && -s $OPEN_CDSP_KMOD && -s $hook/libggml.so ]] || {
+    echo "Build the firmware, module and target/ik-hook/libggml.so first" >&2
+    exit 1
+}
+tmp=$(mktemp -d /lib/firmware/updates/open-cdsp-decode.XXXXXXXX)
+trap 'rm -f -- "$tmp/decode.mbn"; rmdir -- "$tmp"' EXIT
+install -m 0644 "$fw" "$tmp/decode.mbn"
+export OPEN_CDSP_FW="${tmp##*/}/decode.mbn"
+"$repo/tools/open-cdsp-ctl" run /bin/bash -c '
+    export LD_LIBRARY_PATH="$1:$LD_LIBRARY_PATH"
+    shift
+    exec "$@"
+' _ "$hook" "$@"

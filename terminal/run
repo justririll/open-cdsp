@@ -1,0 +1,39 @@
+#!/bin/bash
+# Keep the firmware switch privileged and the terminal session unprivileged.
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+repo=$(dirname "$here")
+if (( EUID != 0 )); then
+    if [[ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+        echo "Start this from your desktop session." >&2
+        exit 1
+    fi
+    if [[ -c /dev/open-cdsp && -e /sys/module/open_cdsp/parameters/draining ]]; then
+        exec "$repo/tools/open-cdsp-ctl" join "$here/build/oc-term"
+    fi
+    exec sudo -- "$here/run" "${DISPLAY:-}" "${WAYLAND_DISPLAY:-}" "${XAUTHORITY:-}" "${XDG_RUNTIME_DIR:-}"
+fi
+if [[ $# != 4 || -z "${SUDO_USER:-}" || "$SUDO_USER" == root ]]; then
+    echo "Run terminal/run as the desktop user." >&2
+    exit 1
+fi
+fw="$repo/target/hexagon-unknown-none-elf/release/open-cdsp"
+export OPEN_CDSP_KMOD="$repo/driver/open_cdsp.ko"
+export OPEN_CDSP_BUS_MHZ=980
+[[ -s "$fw" && -s "$OPEN_CDSP_KMOD" && -x "$here/build/oc-term" ]] || {
+    echo "Build the firmware, module and terminal first." >&2
+    exit 1
+}
+tmp=$(mktemp -d /lib/firmware/updates/open-cdsp-terminal.XXXXXXXX)
+trap 'rm -f -- "$tmp/terminal.mbn"; rmdir -- "$tmp"' EXIT
+install -m 0644 "$fw" "$tmp/terminal.mbn"
+export OPEN_CDSP_FW="${tmp##*/}/terminal.mbn"
+session=(SDL_VIDEO_WAYLAND_ALLOW_LIBDECOR=0)
+[[ -z $1 ]] || session+=("DISPLAY=$1")
+[[ -z $2 ]] || session+=("WAYLAND_DISPLAY=$2" SDL_VIDEODRIVER=wayland)
+[[ -z $3 ]] || session+=("XAUTHORITY=$3")
+[[ -z $4 ]] || session+=("XDG_RUNTIME_DIR=$4")
+"$repo/tools/open-cdsp-ctl" run /bin/bash -c '
+    exec 9>&-
+    exec runuser -u "$1" -- env -u LD_LIBRARY_PATH OCDSP_FD=3 "${@:3}" "$2" 3<>/dev/open-cdsp
+' _ "$SUDO_USER" "$here/build/oc-term" "${session[@]}"
