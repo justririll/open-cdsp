@@ -47,12 +47,31 @@ struct OcdspNpumfCall {
     phases: [u64; 8],
 }
 
+#[repr(C)]
+struct OcdspNnCall {
+    op: u32,
+    n: u32,
+    count: u32,
+    aux0: u32,
+    aux1: u32,
+    aux2: u32,
+    fparam0: f32,
+    fparam1: f32,
+    a: *mut u8,
+    b: *mut u8,
+    c: *mut u8,
+    d: *mut u8,
+    e: *mut u8,
+    f: *mut u8,
+}
+
 unsafe extern "C" {
     static mut __npusr_bss_start: u32;
     static mut __npusr_bss_end: u32;
     fn npusr_bare_run_sr(c: *mut OcdspNpusrCall) -> u32;
     fn npusr_bare_run_mf(c: *mut OcdspNpumfCall) -> u32;
     fn npusr_invalidate_vtcm_cache();
+    fn ocdsp_nn_exec(c: *const OcdspNnCall) -> u32;
 }
 
 #[unsafe(no_mangle)]
@@ -273,5 +292,53 @@ pub(crate) unsafe fn run_mf_cmd() -> (u32, u32) {
         }
         syncht();
         (err, call.usecs as u32)
+    }
+}
+
+/// Resolve an NN buffer argument: if `len == 0` -> null; if `pa_hi == 0xFFFF_FFFF` -> arena VA (`pa_lo`);
+/// otherwise map 36-bit SMMU PA into JTLB (`CACHE_NONE_SHARED`) and return VA.
+unsafe fn resolve_nn_ptr(pa_lo: u32, pa_hi: u32, len: u32, slot: &mut u32) -> *mut u8 {
+    if len == 0 {
+        return core::ptr::null_mut();
+    }
+    if pa_hi == 0xFFFF_FFFF {
+        return pa_lo as *mut u8;
+    }
+    let va = unsafe { map_buf(pa_lo, pa_hi, len, CACHE_L1_L2_WB, slot) };
+    va as *mut u8
+}
+
+#[inline(never)]
+pub(crate) unsafe fn run_nn_cmd() -> (u32, u32) {
+    unsafe {
+        let m = (TELEM_ADDR + 0x100) as *const u32;
+        let op = read_volatile(m.add(0));
+        let n = read_volatile(m.add(1));
+        let count = read_volatile(m.add(2));
+        let aux0 = read_volatile(m.add(3));
+        let aux1 = read_volatile(m.add(4));
+        let aux2 = read_volatile(m.add(5));
+        let fparam0 = f32::from_bits(read_volatile(m.add(6)));
+        let fparam1 = f32::from_bits(read_volatile(m.add(7)));
+
+        let mut slot = 0u32;
+        let mut ptrs = [core::ptr::null_mut::<u8>(); 6];
+        for i in 0..6 {
+            let base = 8 + i * 3;
+            let lo = read_volatile(m.add(base));
+            let hi = read_volatile(m.add(base + 1));
+            let len = read_volatile(m.add(base + 2));
+            ptrs[i] = resolve_nn_ptr(lo, hi, len, &mut slot);
+        }
+        if slot > 0 {
+            isync();
+        }
+        let call = OcdspNnCall {
+            op, n, count, aux0, aux1, aux2, fparam0, fparam1,
+            a: ptrs[0], b: ptrs[1], c: ptrs[2], d: ptrs[3], e: ptrs[4], f: ptrs[5],
+        };
+        let err = ocdsp_nn_exec(&raw const call);
+        syncht();
+        (err, op)
     }
 }

@@ -16,14 +16,14 @@ SECTIONS
     . = 0x8b900000;
     .text : ALIGN(0x1000) {
         *(.text.boot)
-        *(EXCLUDE_FILE(*libnpusr_bare.a *npusr_bare.o *hmx_ops.o) .text*)
-        *(EXCLUDE_FILE(*libnpusr_bare.a *npusr_bare.o *hmx_ops.o) .rodata*)
+        *(EXCLUDE_FILE(*libnpusr_bare.a *npusr_bare.o *hmx_ops.o *nn_ops.o) .text*)
+        *(EXCLUDE_FILE(*libnpusr_bare.a *npusr_bare.o *hmx_ops.o *nn_ops.o) .rodata*)
     } :text
     ASSERT(SIZEOF(.text) <= 0x4000, ".text exceeds mapped 16 KB page")
 
     . = 0x8b904000;
     .data : ALIGN(0x1000) {
-        *(EXCLUDE_FILE(*libnpusr_bare.a *npusr_bare.o *hmx_ops.o) .data*)
+        *(EXCLUDE_FILE(*libnpusr_bare.a *npusr_bare.o *hmx_ops.o *nn_ops.o) .data*)
         . = . + 0x1000;
     } :data
 
@@ -35,6 +35,7 @@ SECTIONS
     .npusr : ALIGN(0x1000) {
         *npusr_bare.o(.text* .rodata*)
         *hmx_ops.o(.text* .rodata*)
+        *nn_ops.o(.text* .rodata*)
     } :npusr
     ASSERT(SIZEOF(.npusr) <= 0x20000, "npusr code exceeds mapped 128 KB pages")
 

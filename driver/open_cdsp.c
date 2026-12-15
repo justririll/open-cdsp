@@ -1030,7 +1030,8 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 			caps.features |= OPEN_CDSP_FEATURE_PIPELINE;
 		if (supports_multi(caps.firmware))
 			caps.features |= OPEN_CDSP_FEATURE_MULTI;
-		caps.features |= OPEN_CDSP_FEATURE_DMABUF | OPEN_CDSP_FEATURE_NPUSR;
+		caps.features |= OPEN_CDSP_FEATURE_DMABUF | OPEN_CDSP_FEATURE_NPUSR |
+				 OPEN_CDSP_FEATURE_NN_OPS;
 		if (caps.firmware >= 4 && caps.firmware <= 16)
 			caps.formats = caps.firmware >= 16 ? GENMASK(7, 0) :
 				caps.firmware == 15 ? GENMASK(6, 0) :
@@ -1603,6 +1604,83 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 		if (!ret && copy_to_user((void __user *)arg, req, sizeof(*req)))
 			ret = -EFAULT;
 		kfree(req);
+		return ret;
+	}
+	case OPEN_CDSP_IOC_NN_OP: {
+		struct open_cdsp_nn_op req;
+		u32 fw = readl(mailbox + 4), res = 0;
+		u32 b_lo[6] = {0}, b_hi[6] = {0}, b_len[6] = {0};
+		u64 t0;
+		int ret, i;
+
+		if (readl(mailbox) != 0x43445350 || fw < 16)
+			return -EOPNOTSUPP;
+		if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+			return -EFAULT;
+		if (req.op > OPEN_CDSP_NN_GQA_ATTN || !req.n)
+			return -EINVAL;
+		mutex_lock(&ctx->lock);
+		for (i = 0; i < 6; i++) {
+			u32 len = req.bufs[i].len;
+
+			if (!len)
+				continue;
+			if (!req.bufs[i].handle) {
+				if ((u64)req.bufs[i].offset + len > CDSP_ARENA_SIZE) {
+					mutex_unlock(&ctx->lock);
+					return -ERANGE;
+				}
+				b_lo[i] = (u32)(CDSP_ARENA_PA + req.bufs[i].offset);
+				b_hi[i] = 0xFFFFFFFFU; /* sentinel: arena VA */
+				b_len[i] = len;
+			} else {
+				struct open_cdsp_buf *b = idr_find(&ctx->bufs, req.bufs[i].handle);
+				u64 pa;
+
+				if (!b || b->is_phys || (u64)req.bufs[i].offset + len > b->size ||
+				    (b->is_dmabuf ? b->dmabuf_sgt->nents : b->sgt.nents) != 1) {
+					mutex_unlock(&ctx->lock);
+					return -EINVAL;
+				}
+				pa = ((g_cb_sids[b->cb_idx] << 32) | (u64)b->iova) + req.bufs[i].offset;
+				b_lo[i] = lower_32_bits(pa);
+				b_hi[i] = upper_32_bits(pa);
+				b_len[i] = len;
+			}
+		}
+		ret = begin_job(ctx, fw, NULL);
+		if (!ret) {
+			void __iomem *m = mailbox + 0x100;
+
+			memset(ctx->windows, 0, sizeof(ctx->windows));
+			writel_relaxed(req.op, m + 0);
+			writel_relaxed(req.n, m + 4);
+			writel_relaxed(req.count, m + 8);
+			writel_relaxed(req.aux0, m + 12);
+			writel_relaxed(req.aux1, m + 16);
+			writel_relaxed(req.aux2, m + 20);
+			writel_relaxed(req.fparam0, m + 24);
+			writel_relaxed(req.fparam1, m + 28);
+			for (i = 0; i < 6; i++) {
+				writel_relaxed(b_lo[i], m + 32 + i * 12);
+				writel_relaxed(b_hi[i], m + 36 + i * 12);
+				writel_relaxed(b_len[i], m + 40 + i * 12);
+			}
+			t0 = ktime_get_ns();
+			ret = cdsp_cmd(36, 0, 0, 0, &res);
+			if (!ret) {
+				req.cycles = readl(mailbox + 0x50);
+				atomic64_add(ktime_get_ns() - t0, &stat_busy_ns);
+				atomic64_inc(&stat_jobs);
+				atomic64_add(req.cycles, &stat_cycles);
+				if (res)
+					ret = -EOPNOTSUPP;
+			}
+			mutex_unlock(&session_lock);
+		}
+		mutex_unlock(&ctx->lock);
+		if (!ret && copy_to_user((void __user *)arg, &req, sizeof(req)))
+			ret = -EFAULT;
 		return ret;
 	}
 	case OPEN_CDSP_IOC_ALLOC_PHYS: {

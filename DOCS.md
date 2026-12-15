@@ -105,7 +105,9 @@ ioctl(fd, OPEN_CDSP_IOC_MAP_DMABUF, &dm);
 ```
 
 ### Step 5: Execute Single, Batched, or Async Ops
-**Single synchronous matmul:**
+- **On-NPU Transformer Primitives (`OPEN_CDSP_IOC_NN_OP`, `OPEN_CDSP_FEATURE_NN_OPS = 1 << 14`):**
+  - `OPEN_CDSP_NN_RMSNORM (0)`, `OPEN_CDSP_NN_ROPE (1)`, `OPEN_CDSP_NN_SWIGLU (2)`, `OPEN_CDSP_NN_ADD (3)`, `OPEN_CDSP_NN_DEQUANT_Q4I8 (4)`, and 4-thread `OPEN_CDSP_NN_GQA_ATTN (5)` over `MAP_USER` KV-cache (`tools/test_nn_ops.c`).
+- **Single synchronous matmul:**
 ```c
 struct open_cdsp_matmul req = {
     .format        = OPEN_CDSP_INT8,

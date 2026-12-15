@@ -62,6 +62,7 @@ const CMD_HMX_U8S8: u32 = 32;
 const CMD_HMX_Q4_INT8: u32 = 33;
 const CMD_NPUSR_CONV: u32 = 34;
 const CMD_NPUMF_V21: u32 = 35;
+const CMD_NN_OP: u32 = 36;
 const CMD_MATVEC_Q8_SUPER: u32 = 24;
 const CMD_MATMUL_Q4_BATCH4: u32 = 25;
 const CMD_HMX_PROBE: u32 = 26;
@@ -553,6 +554,7 @@ unsafe fn exec_cmd(
         CMD_HMX_Q4_INT8 => compute::hmx_q4_int8(a0, a1, a2),
         CMD_NPUSR_CONV => npusr::run_sr_cmd(),
         CMD_NPUMF_V21 => npusr::run_mf_cmd(),
+        CMD_NN_OP => npusr::run_nn_cmd(),
             CMD_MATMUL_Q4_HMX => {
                 // HMX FP16 prefill and single-token Q4 decode.
                 let md = &*(MATVEC_DESC_ADDR as *const MatvecDesc);

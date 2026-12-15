@@ -84,6 +84,7 @@ struct open_cdsp_dmabuf_req {
 #define OPEN_CDSP_FEATURE_PIPELINE (1U << 11)
 #define OPEN_CDSP_FEATURE_DMABUF   (1U << 12)
 #define OPEN_CDSP_FEATURE_NPUSR    (1U << 13)
+#define OPEN_CDSP_FEATURE_NN_OPS   (1U << 14)
 #define OPEN_CDSP_QUEUE_MAX 32
 #define OPEN_CDSP_MATMUL_AFFINE    (1U << 1)
 
@@ -180,8 +181,37 @@ struct open_cdsp_npumf_req {
 	__u64 phases[8];      /* out */
 };
 
+#define OPEN_CDSP_NN_RMSNORM       0
+#define OPEN_CDSP_NN_ROPE          1
+#define OPEN_CDSP_NN_SWIGLU        2
+#define OPEN_CDSP_NN_ADD           3
+#define OPEN_CDSP_NN_DEQUANT_Q4I8  4
+#define OPEN_CDSP_NN_GQA_ATTN      5
+
+struct open_cdsp_nn_buf {
+	__u32 handle;  /* 0 = 16 MB shared arena; >0 = MAP_USER / MAP_DMABUF handle */
+	__u32 offset;  /* byte offset inside arena or mapped buffer */
+	__u32 len;     /* byte length (0 = unused / NULL) */
+	__u32 reserved;
+};
+
+struct open_cdsp_nn_op {
+	__u32 op;
+	__u32 n;
+	__u32 count;
+	__u32 aux0;
+	__u32 aux1;
+	__u32 aux2;
+	__u32 fparam0; /* IEEE-754 f32 bits */
+	__u32 fparam1; /* IEEE-754 f32 bits */
+	struct open_cdsp_nn_buf bufs[6]; /* [a, b, c, d, e, f] */
+	__u32 cycles;  /* out */
+	__u32 reserved;
+};
+
 #define OPEN_CDSP_IOC_MAP_DMABUF   _IOWR(OPEN_CDSP_IOC_MAGIC, 14, struct open_cdsp_dmabuf_req)
 #define OPEN_CDSP_IOC_NPUSR        _IOWR(OPEN_CDSP_IOC_MAGIC, 15, struct open_cdsp_npusr_req)
 #define OPEN_CDSP_IOC_NPUMF        _IOWR(OPEN_CDSP_IOC_MAGIC, 16, struct open_cdsp_npumf_req)
+#define OPEN_CDSP_IOC_NN_OP        _IOWR(OPEN_CDSP_IOC_MAGIC, 17, struct open_cdsp_nn_op)
 
 #endif /* _OPEN_CDSP_UAPI_H */

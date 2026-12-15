@@ -22,6 +22,8 @@
 #include <arm_neon.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <linux/futex.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -30,8 +32,37 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+
+static uint32_t g_sleep_gen = 0;
+static uint32_t g_sleep_arrived = 0;
+static int g_use_sleep_barrier = -1;
+
+void open_cdsp_sleep_barrier(int ith, int nth);
+void open_cdsp_sleep_barrier(int ith, int nth) {
+    (void)ith;
+    if (nth <= 1) return;
+    if (g_use_sleep_barrier < 0) {
+        const char *e = getenv("OPEN_CDSP_SLEEP_BARRIER");
+        g_use_sleep_barrier = (e && e[0] == '1') ? 1 : 0;
+    }
+    uint32_t gen = __atomic_load_n(&g_sleep_gen, __ATOMIC_ACQUIRE);
+    if (__atomic_add_fetch(&g_sleep_arrived, 1, __ATOMIC_ACQ_REL) == (uint32_t)nth) {
+        __atomic_store_n(&g_sleep_arrived, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_sleep_gen, gen + 1, __ATOMIC_RELEASE);
+        if (g_use_sleep_barrier)
+            syscall(SYS_futex, &g_sleep_gen, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+    } else {
+        while (__atomic_load_n(&g_sleep_gen, __ATOMIC_ACQUIRE) == gen) {
+            if (g_use_sleep_barrier)
+                syscall(SYS_futex, &g_sleep_gen, FUTEX_WAIT_PRIVATE, gen, NULL, NULL, 0);
+            else
+                __asm__ __volatile__("yield" ::: "memory");
+        }
+    }
+}
 
 #if __has_include("open_cdsp_uapi.h")
 #include "open_cdsp_uapi.h"
