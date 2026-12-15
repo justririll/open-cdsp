@@ -182,6 +182,7 @@ unsafe fn ensure_hmx_ssr() {
 }
 
 #[inline(never)]
+#[unsafe(link_section = ".kernels")]
 pub(crate) unsafe fn run_sr_cmd() -> (u32, u32) {
     unsafe {
         ensure_hmx_ssr();
@@ -238,6 +239,7 @@ pub(crate) unsafe fn run_sr_cmd() -> (u32, u32) {
 }
 
 #[inline(never)]
+#[unsafe(link_section = ".kernels")]
 pub(crate) unsafe fn run_mf_cmd() -> (u32, u32) {
     unsafe {
         ensure_hmx_ssr();
@@ -309,9 +311,9 @@ unsafe fn resolve_nn_ptr(pa_lo: u32, pa_hi: u32, len: u32, slot: &mut u32) -> *m
 }
 
 #[inline(never)]
-pub(crate) unsafe fn run_nn_cmd() -> (u32, u32) {
+#[unsafe(link_section = ".kernels")]
+unsafe fn exec_nn_from_ptr(m: *const u32) -> (u32, u32) {
     unsafe {
-        let m = (TELEM_ADDR + 0x100) as *const u32;
         let op = read_volatile(m.add(0));
         let n = read_volatile(m.add(1));
         let count = read_volatile(m.add(2));
@@ -338,7 +340,73 @@ pub(crate) unsafe fn run_nn_cmd() -> (u32, u32) {
             a: ptrs[0], b: ptrs[1], c: ptrs[2], d: ptrs[3], e: ptrs[4], f: ptrs[5],
         };
         let err = ocdsp_nn_exec(&raw const call);
+        (err, op)
+    }
+}
+
+#[inline(never)]
+#[unsafe(link_section = ".kernels")]
+pub(crate) unsafe fn run_nn_cmd() -> (u32, u32) {
+    unsafe {
+        let (err, op) = exec_nn_from_ptr((TELEM_ADDR + 0x100) as *const u32);
         asm!("syncht", "l2gcleaninv", "syncht", options(nostack, preserves_flags));
         (err, op)
+    }
+}
+
+/// Execute up to 64 chained NN_OP + Q4I8 matmul nodes in a single doorbell (mailbox + 0x800, 112 B/node).
+#[inline(never)]
+#[unsafe(link_section = ".kernels")]
+pub(crate) unsafe fn run_nn_graph_cmd(count: u32) -> (u32, u32) {
+    if count == 0 || count > 64 {
+        return (0xdead_0001, 0);
+    }
+    unsafe {
+        let mut need_l2_flush = false;
+        for i in 0..count {
+            let node = (TELEM_ADDR + 0x800 + (i as usize) * 112) as *const u32;
+            let kind = read_volatile(node.add(0));
+            if kind == 0 {
+                let (err, op) = exec_nn_from_ptr(node.add(1));
+                if op == 5 {
+                    need_l2_flush = true;
+                }
+                if err != 0 {
+                    if need_l2_flush {
+                        asm!("syncht", "l2gcleaninv", "syncht", options(nostack, preserves_flags));
+                    }
+                    return (err, i);
+                }
+            } else if kind == 1 {
+                let pa_lo = read_volatile(node.add(1));
+                let pa_hi = read_volatile(node.add(2));
+                let mode = read_volatile(node.add(3));
+                let x_va = read_volatile(node.add(4));
+                let y_va = read_volatile(node.add(5));
+                let m = read_volatile(node.add(6));
+                let k = read_volatile(node.add(7));
+                let md = (crate::MATVEC_DESC_ADDR) as *mut u32;
+                write_volatile(md.add(0), 0);
+                write_volatile(md.add(1), x_va);
+                write_volatile(md.add(2), y_va);
+                write_volatile(md.add(3), m);
+                write_volatile(md.add(4), k);
+                let (r0, _) = crate::compute::hmx_q4_int8(pa_lo, pa_hi, mode);
+                if r0 == 0xdead_0001 {
+                    if need_l2_flush {
+                        asm!("syncht", "l2gcleaninv", "syncht", options(nostack, preserves_flags));
+                    }
+                    return (r0, i);
+                }
+            } else {
+                return (0xdead_0001, i);
+            }
+        }
+        if need_l2_flush {
+            asm!("syncht", "l2gcleaninv", "syncht", options(nostack, preserves_flags));
+        } else {
+            syncht();
+        }
+        (count, 0)
     }
 }

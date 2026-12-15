@@ -106,7 +106,9 @@ ioctl(fd, OPEN_CDSP_IOC_MAP_DMABUF, &dm);
 
 ### Step 5: Execute Single, Batched, or Async Ops
 - **On-NPU Transformer Primitives (`OPEN_CDSP_IOC_NN_OP`, `OPEN_CDSP_FEATURE_NN_OPS = 1 << 14`):**
-  - `OPEN_CDSP_NN_RMSNORM (0)`, `OPEN_CDSP_NN_ROPE (1)`, `OPEN_CDSP_NN_SWIGLU (2)`, `OPEN_CDSP_NN_ADD (3)`, `OPEN_CDSP_NN_DEQUANT_Q4I8 (4)`, and 4-thread `OPEN_CDSP_NN_GQA_ATTN (5)` over `MAP_USER` KV-cache (`tools/test_nn_ops.c`).
+  - 4-thread HVX-accelerated ops: `OPEN_CDSP_NN_RMSNORM (0)`, `OPEN_CDSP_NN_ROPE (1)`, `OPEN_CDSP_NN_SWIGLU (2)`, `OPEN_CDSP_NN_ADD (3)`, `OPEN_CDSP_NN_DEQUANT_Q4I8 (4)`, HVX `qf32` FlashDecoding `OPEN_CDSP_NN_GQA_ATTN (5)` over `MAP_USER` KV-cache, and `OPEN_CDSP_NN_QUANT_Q4I8 (6)` (`tools/test_nn_ops.c`).
+- **Single-Doorbell Heterogeneous Graph (`OPEN_CDSP_IOC_NN_GRAPH`, `CMD_NN_GRAPH = 37`):**
+  - Chains up to `OPEN_CDSP_GRAPH_MAX_NODES` (64) mixed `OPEN_CDSP_GRAPH_NODE_NN` + `OPEN_CDSP_GRAPH_NODE_Q4I8` nodes in a single ioctl (`tools/test_npu_layer.c` executes a full 28-node Qwen3-4B transformer layer 100% on NPU per ioctl).
 - **Single synchronous matmul:**
 ```c
 struct open_cdsp_matmul req = {

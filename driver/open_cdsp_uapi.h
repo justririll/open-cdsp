@@ -187,6 +187,11 @@ struct open_cdsp_npumf_req {
 #define OPEN_CDSP_NN_ADD           3
 #define OPEN_CDSP_NN_DEQUANT_Q4I8  4
 #define OPEN_CDSP_NN_GQA_ATTN      5
+#define OPEN_CDSP_NN_QUANT_Q4I8    6
+
+#define OPEN_CDSP_GRAPH_MAX        64
+#define OPEN_CDSP_GRAPH_NODE_NN    0
+#define OPEN_CDSP_GRAPH_NODE_Q4I8  1
 
 struct open_cdsp_nn_buf {
 	__u32 handle;  /* 0 = 16 MB shared arena; >0 = MAP_USER / MAP_DMABUF handle */
@@ -209,9 +214,27 @@ struct open_cdsp_nn_op {
 	__u32 reserved;
 };
 
+struct open_cdsp_graph_node {
+	__u32 kind; /* OPEN_CDSP_GRAPH_NODE_NN or OPEN_CDSP_GRAPH_NODE_Q4I8 */
+	__u32 reserved;
+	union {
+		struct open_cdsp_nn_op nn;
+		struct open_cdsp_matmul mm;
+	} u;
+};
+
+struct open_cdsp_graph {
+	__u32 count;
+	__u32 completed;
+	__u32 total_cycles;
+	__u32 reserved;
+	struct open_cdsp_graph_node nodes[OPEN_CDSP_GRAPH_MAX];
+};
+
 #define OPEN_CDSP_IOC_MAP_DMABUF   _IOWR(OPEN_CDSP_IOC_MAGIC, 14, struct open_cdsp_dmabuf_req)
 #define OPEN_CDSP_IOC_NPUSR        _IOWR(OPEN_CDSP_IOC_MAGIC, 15, struct open_cdsp_npusr_req)
 #define OPEN_CDSP_IOC_NPUMF        _IOWR(OPEN_CDSP_IOC_MAGIC, 16, struct open_cdsp_npumf_req)
 #define OPEN_CDSP_IOC_NN_OP        _IOWR(OPEN_CDSP_IOC_MAGIC, 17, struct open_cdsp_nn_op)
+#define OPEN_CDSP_IOC_NN_GRAPH     _IOWR(OPEN_CDSP_IOC_MAGIC, 18, struct open_cdsp_graph)
 
 #endif /* _OPEN_CDSP_UAPI_H */
