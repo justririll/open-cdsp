@@ -123,6 +123,11 @@ static pthread_mutex_t g_rej_mu = PTHREAD_MUTEX_INITIALIZER;
 #ifdef OPEN_CDSP_IOC_SUBMIT
 static int g_queue;
 #endif
+#ifdef OPEN_CDSP_IOC_NN_GRAPH
+static int g_nn_graph;
+static unsigned long long g_stat_nn_graphs;
+static inline uint32_t ocdsp_f2u(float f) { union { float f; uint32_t u; } v = { f }; return v.u; }
+#endif
 static unsigned long long g_stat_queues;
 
 static inline uint32_t scale_count(uint32_t k) {
@@ -400,6 +405,9 @@ static void open_cdsp_atexit(void) {
     }
 #endif
     if (g_stat_queues) fprintf(stderr, "open-cdsp: %llu grouped submissions\n", g_stat_queues);
+#ifdef OPEN_CDSP_IOC_NN_GRAPH
+    if (g_stat_nn_graphs) fprintf(stderr, "open-cdsp: %llu NN_GRAPH fused MoE submissions\n", g_stat_nn_graphs);
+#endif
     if (g_stat_calls > 0) {
         fprintf(stderr, "open-cdsp: summary: %llu calls (%llu prefill batch4), %.2f GB read, %.1f ms (avg %.2f GB/s)\n",
                 (unsigned long long)g_stat_calls,
@@ -529,6 +537,13 @@ static int open_cdsp_init(void) {
             g_short = !!(caps.features & OPEN_CDSP_FEATURE_SHORT_K);
             g_affine = !!(caps.features & OPEN_CDSP_FEATURE_AFFINE);
             g_queue = !!(caps.features & OPEN_CDSP_FEATURE_QUEUE);
+#endif
+#ifdef OPEN_CDSP_IOC_NN_GRAPH
+            {
+                const char *nng = getenv("OPEN_CDSP_NN_GRAPH");
+                if ((caps.features & OPEN_CDSP_FEATURE_NN_OPS) && nng && nng[0] == '1')
+                    g_nn_graph = 1;
+            }
 #endif
             fprintf(stderr, "open-cdsp: driver compute API v%u, firmware %u\n",
                     caps.abi, caps.firmware);
@@ -3459,6 +3474,99 @@ static int grouped_decode(const struct ggml_tensor *up, const struct ggml_tensor
     }
     struct timespec begin, end;
     clock_gettime(CLOCK_MONOTONIC, &begin);
+#if defined(OPEN_CDSP_IOC_NN_GRAPH) && defined(OPEN_CDSP_HMX_Q4_INT8)
+    /* Single-doorbell fused MoE (up + gate + Dequant + HVX SwiGLU) 100% on NPU!
+     * Fires automatically on Qwen4-35B-A3B Q3_K routed experts (8*5=40 nodes) and Q4_0 shared_gate (5 nodes). */
+    if (g_nn_graph && q4i8 && fused && miss_cnt == 0 && swiglu_limit(dst) == 0.0f &&
+        (uint64_t)total_routes * 5ULL <= OPEN_CDSP_GRAPH_MAX) {
+        int can_graph = 1;
+        uint32_t stride_f = (m * 4u + 127u) & ~127u;
+        if ((uint64_t)CDSP_Y_OFF + (uint64_t)total_routes * 9ULL * stride_f > (uint64_t)(16u * 1024u * 1024u))
+            can_graph = 0;
+        for (uint32_t idx = 0; can_graph && idx < total_routes; idx++) {
+            if (!route_hit[idx] || weights[idx * 2]->q4i8_bias || weights[idx * 2 + 1]->q4i8_bias)
+                can_graph = 0;
+        }
+        if (can_graph) {
+            static struct open_cdsp_graph ng;
+            memset(&ng, 0, sizeof(ng));
+            uint32_t a_cur = CDSP_Y_OFF;
+            uint32_t out_offs[OPEN_CDSP_QUEUE_MAX];
+            for (uint32_t idx = 0; idx < total_routes; idx++) {
+                uint32_t jb = (uint32_t)job_base[idx];
+                uint32_t xi = x_slot[idx];
+                ocdsp_wgt_t *wu = weights[idx * 2];
+                ocdsp_wgt_t *wg = weights[idx * 2 + 1];
+                uint32_t yi_u = a_cur; a_cur += stride_f;
+                uint32_t yi_g = a_cur; a_cur += stride_f;
+                uint32_t rs_u = a_cur; a_cur += stride_f;
+                uint32_t ws_u = a_cur; a_cur += stride_f;
+                uint32_t rs_g = a_cur; a_cur += stride_f;
+                uint32_t ws_g = a_cur; a_cur += stride_f;
+                uint32_t tu   = a_cur; a_cur += stride_f;
+                uint32_t tg   = a_cur; a_cur += stride_f;
+                uint32_t yout = a_cur; a_cur += stride_f;
+                out_offs[idx] = yout;
+
+                memcpy(g_arena + rs_u, wu->q4i8_row_scale, (size_t)m * sizeof(float));
+                memcpy(g_arena + ws_u, wu->q4i8_wsum,      (size_t)m * sizeof(int32_t));
+                memcpy(g_arena + rs_g, wg->q4i8_row_scale, (size_t)m * sizeof(float));
+                memcpy(g_arena + ws_g, wg->q4i8_wsum,      (size_t)m * sizeof(int32_t));
+
+                struct open_cdsp_graph_node *n0 = &ng.nodes[ng.count++];
+                n0->kind = OPEN_CDSP_GRAPH_NODE_Q4I8;
+                n0->u.mm = queue.jobs[jb];
+                n0->u.mm.y_offset = yi_u;
+
+                struct open_cdsp_graph_node *n1 = &ng.nodes[ng.count++];
+                n1->kind = OPEN_CDSP_GRAPH_NODE_Q4I8;
+                n1->u.mm = queue.jobs[jb + 1];
+                n1->u.mm.y_offset = yi_g;
+
+                struct open_cdsp_graph_node *n2 = &ng.nodes[ng.count++];
+                n2->kind = OPEN_CDSP_GRAPH_NODE_NN;
+                n2->u.nn = (struct open_cdsp_nn_op){
+                    .op = OPEN_CDSP_NN_DEQUANT_Q4I8, .n = m, .aux0 = 1,
+                    .fparam0 = ocdsp_f2u(q4_xscale[xi]), .fparam1 = ocdsp_f2u(q4_xmin[xi]),
+                    .bufs = { {0, yi_u, m * 4u, 0}, {0, rs_u, m * 4u, 0}, {0, ws_u, m * 4u, 0}, {0, tu, m * 4u, 0} },
+                };
+
+                struct open_cdsp_graph_node *n3 = &ng.nodes[ng.count++];
+                n3->kind = OPEN_CDSP_GRAPH_NODE_NN;
+                n3->u.nn = (struct open_cdsp_nn_op){
+                    .op = OPEN_CDSP_NN_DEQUANT_Q4I8, .n = m, .aux0 = 1,
+                    .fparam0 = ocdsp_f2u(q4_xscale[xi]), .fparam1 = ocdsp_f2u(q4_xmin[xi]),
+                    .bufs = { {0, yi_g, m * 4u, 0}, {0, rs_g, m * 4u, 0}, {0, ws_g, m * 4u, 0}, {0, tg, m * 4u, 0} },
+                };
+
+                struct open_cdsp_graph_node *n4 = &ng.nodes[ng.count++];
+                n4->kind = OPEN_CDSP_GRAPH_NODE_NN;
+                n4->u.nn = (struct open_cdsp_nn_op){
+                    .op = OPEN_CDSP_NN_SWIGLU, .n = m,
+                    .bufs = { {0, tg, m * 4u, 0}, {0, tu, m * 4u, 0}, {0}, {0, yout, m * 4u, 0} },
+                };
+            }
+            if (ioctl(g_fd, OPEN_CDSP_IOC_NN_GRAPH, &ng) == 0 && ng.completed == ng.count) {
+                clock_gettime(CLOCK_MONOTONIC, &end);
+                for (uint32_t t = 0; t < n_tok; t++) {
+                    for (uint32_t i = 0; i < routes; i++) {
+                        uint32_t idx = t * routes + i;
+                        float *y = ids
+                            ? (float *)((char *)dst->data + i * dst->nb[1] + t * dst->nb[2])
+                            : (float *)((char *)dst->data + t * dst->nb[1]);
+                        memcpy(y, g_arena + out_offs[idx], (size_t)m * sizeof(float));
+                    }
+                }
+                decode_q4i8 += queue.count;
+                g_stat_calls += queue.count;
+                g_stat_nn_graphs++;
+                g_stat_bytes += bytes;
+                g_stat_ms += (end.tv_sec - begin.tv_sec) * 1e3 + (end.tv_nsec - begin.tv_nsec) * 1e-6;
+                return 0;
+            }
+        }
+    }
+#endif
 #ifdef OPEN_CDSP_IOC_SUBMIT_START
     if (miss_cnt > 0) {
         if (ioctl(g_fd, OPEN_CDSP_IOC_SUBMIT_START, &queue)) return -1;
