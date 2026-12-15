@@ -797,7 +797,7 @@ static int begin_job(struct open_cdsp_ctx *ctx, u32 fw, bool *resume)
 			if (!cdsp_hmx_enable())
 				hmx_ready = true;
 		}
-		if (target >= 0x17 && target <= 0x4E && target != cur_pll_l) {
+		if (target >= 0x17 && target <= 0x49 && target != cur_pll_l) {
 			u32 res = 0;
 
 			if (!cdsp_cmd(16, target, 0, 0, &res)) {

@@ -222,7 +222,7 @@ unsafe fn exec_cmd(
                 // __alpha_pll_trion_set_rate with LUCID_5LPE_PLL_LATCH_INPUT=BIT(14),
                 // ACK_LATCH=BIT(13), LOCK_DET=BIT(31)).
                 // a0 == 0: read-only -> returns (PLL_L_VAL, PLL_MODE).
-                // a0 in 0x17..=0x4E (441.6..1497.6 MHz, TURBO_L1): slew PLL live.
+                // a0 in 0x17..=0x49 (441.6..1401.6 MHz, verified ceiling on TURBO_L1): slew PLL live.
                 let base = map_phys_64k(Q6_PLL_BASE);
                 let pll_mode = (base + 0x00) as *mut u32;
                 let pll_l_val = (base + 0x10) as *mut u32;
@@ -232,7 +232,7 @@ unsafe fn exec_cmd(
                     let m = read_volatile(pll_mode);
                     unmap_phys_page();
                     (l, m)
-                } else if (0x17..=0x4E).contains(&a0) {
+                } else if (0x17..=0x49).contains(&a0) {
                     let budget = 20_000_000u64;
                     let mut flags: u32 = 0;
                     // Slew in small steps (<= 8 L per latch) so the VCO never overshoots.
@@ -325,10 +325,10 @@ unsafe fn exec_cmd(
                     }
                 } else {
                     let mut set = 0u32;
-                    while set < 128 {
+                    while set < 64 {
                         let mut way = 0u32;
                         while way < 8 {
-                            let idx = (set << 5) | way;
+                            let idx = (set << 6) | way;
                             asm!(
                                 "dccleaninvidx({i})",
                                 i = in(reg) idx,
