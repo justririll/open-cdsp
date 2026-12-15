@@ -3449,6 +3449,58 @@ static void cpu_fallback_matvec(enum ggml_type type, const uint8_t *w_base,
 }
 
 /* Pack it once. Up and gate share that input, with separate output slots. */
+#ifdef OPEN_CDSP_HMX_Q4_INT8
+/* Deferred multi-threaded post-processing (unpack + Q4_K bias + SwiGLU) across all ggml threads. */
+static struct {
+    int active;
+    int fused;
+    uint32_t m, n_tok, routes, total_routes, pairs;
+    float limit;
+    const struct ggml_tensor *ids;
+    struct ggml_tensor *dst;
+    uint8_t route_hit[OPEN_CDSP_QUEUE_MAX];
+    uint32_t y_off_u[OPEN_CDSP_QUEUE_MAX];
+    uint32_t y_off_g[OPEN_CDSP_QUEUE_MAX];
+    uint32_t x_slot[OPEN_CDSP_QUEUE_MAX];
+    ocdsp_wgt_t *wu[OPEN_CDSP_QUEUE_MAX];
+    ocdsp_wgt_t *wg[OPEN_CDSP_QUEUE_MAX];
+    float xmin[OPEN_CDSP_QUEUE_MAX];
+    float xscale[OPEN_CDSP_QUEUE_MAX];
+    float xsum[OPEN_CDSP_QUEUE_MAX][512];
+} g_mt_unpack;
+
+void open_cdsp_grouped_finish(int ith, int nth);
+void open_cdsp_grouped_finish(int ith, int nth) {
+    if (!g_mt_unpack.active) return;
+    uint32_t total = g_mt_unpack.total_routes;
+    uint32_t m = g_mt_unpack.m;
+    uint32_t routes = g_mt_unpack.routes;
+    for (uint32_t idx = (uint32_t)ith; idx < total; idx += (uint32_t)nth) {
+        if (!g_mt_unpack.route_hit[idx]) continue;
+        uint32_t t = idx / routes;
+        uint32_t i = idx % routes;
+        float *y = (float *)((char *)g_mt_unpack.dst->data + i * g_mt_unpack.dst->nb[1] + t * g_mt_unpack.dst->nb[2]);
+        uint32_t xi = g_mt_unpack.x_slot[idx];
+        ocdsp_wgt_t *wu = g_mt_unpack.wu[idx];
+        const int32_t *ai = (const int32_t *)(g_arena + g_mt_unpack.y_off_u[idx]);
+        if (g_mt_unpack.fused) {
+            ocdsp_wgt_t *wg = g_mt_unpack.wg[idx];
+            const int32_t *gi = (const int32_t *)(g_arena + g_mt_unpack.y_off_g[idx]);
+            float tmp_u[m], tmp_g[m];
+            unpack_q4i8_y(tmp_u, ai, wu, m, g_mt_unpack.xmin[xi], g_mt_unpack.xscale[xi]);
+            if (wu->q4i8_bias) add_q4i8_bias(tmp_u, wu, m, g_mt_unpack.xsum[xi]);
+            unpack_q4i8_y(tmp_g, gi, wg, m, g_mt_unpack.xmin[xi], g_mt_unpack.xscale[xi]);
+            if (wg->q4i8_bias) add_q4i8_bias(tmp_g, wg, m, g_mt_unpack.xsum[xi]);
+            for (uint32_t r = 0; r < m; ++r)
+                y[r] = swiglu_value(tmp_u[r], tmp_g[r], g_mt_unpack.limit);
+        } else {
+            unpack_q4i8_y(y, ai, wu, m, g_mt_unpack.xmin[xi], g_mt_unpack.xscale[xi]);
+            if (wu->q4i8_bias) add_q4i8_bias(y, wu, m, g_mt_unpack.xsum[xi]);
+        }
+    }
+}
+#endif
+
 static int grouped_decode(const struct ggml_tensor *up, const struct ggml_tensor *gate,
                           const struct ggml_tensor *x, const struct ggml_tensor *ids,
                           struct ggml_tensor *dst, int fused) {
@@ -3787,6 +3839,41 @@ static int grouped_decode(const struct ggml_tensor *up, const struct ggml_tensor
         if (ioctl(g_fd, OPEN_CDSP_IOC_SUBMIT, &queue) || queue.completed != queue.count) return -1;
     }
     clock_gettime(CLOCK_MONOTONIC, &end);
+#ifdef OPEN_CDSP_HMX_Q4_INT8
+    if (q4i8 && ids && total_routes >= 2) {
+        g_mt_unpack.active = 1;
+        g_mt_unpack.fused = fused;
+        g_mt_unpack.m = m;
+        g_mt_unpack.n_tok = n_tok;
+        g_mt_unpack.routes = routes;
+        g_mt_unpack.total_routes = total_routes;
+        g_mt_unpack.pairs = pairs;
+        g_mt_unpack.limit = fused ? swiglu_limit(dst) : 0.0f;
+        g_mt_unpack.ids = ids;
+        g_mt_unpack.dst = dst;
+        for (uint32_t xi = 0; xi < x_pack_cnt; xi++) {
+            g_mt_unpack.xmin[xi] = q4_xmin[xi];
+            g_mt_unpack.xscale[xi] = q4_xscale[xi];
+            memcpy(g_mt_unpack.xsum[xi], q4_xsum[xi], (size_t)(weights[0]->k_pad >> 5) * sizeof(float));
+        }
+        for (uint32_t idx = 0; idx < total_routes; idx++) {
+            g_mt_unpack.route_hit[idx] = (uint8_t)route_hit[idx];
+            if (!route_hit[idx]) continue;
+            uint32_t jb = (uint32_t)job_base[idx];
+            g_mt_unpack.y_off_u[idx] = queue.jobs[jb].y_offset;
+            g_mt_unpack.y_off_g[idx] = fused ? queue.jobs[jb + 1].y_offset : 0;
+            g_mt_unpack.x_slot[idx] = x_slot[idx];
+            g_mt_unpack.wu[idx] = weights[idx * pairs];
+            g_mt_unpack.wg[idx] = fused ? weights[idx * pairs + 1] : NULL;
+        }
+        decode_q4i8 += queue.count;
+        g_stat_calls += queue.count;
+        g_stat_queues++;
+        g_stat_bytes += bytes;
+        g_stat_ms += (end.tv_sec - begin.tv_sec) * 1e3 + (end.tv_nsec - begin.tv_nsec) * 1e-6;
+        return 0;
+    }
+#endif
     for (uint32_t t = 0; t < n_tok; t++) {
         for (uint32_t i = 0; i < routes; i++) {
             uint32_t idx = t * routes + i;
@@ -3971,6 +4058,7 @@ int open_cdsp_mul_mat_id_run(const struct ggml_tensor *src0,
     const uint32_t m = (uint32_t)src0->ne[1];
     const uint32_t k = (uint32_t)src0->ne[0];
 #ifdef OPEN_CDSP_HMX_Q4_INT8
+    g_mt_unpack.active = 0;
     if (g_precache) precache_moe_tensor(src0);
 #endif
 
@@ -4011,6 +4099,7 @@ int open_cdsp_can_moe_fused_up_gate(const struct ggml_tensor *dst) {
     const struct ggml_tensor *src1   = dst->src[2];
     const struct ggml_tensor *ids    = dst->src[3];
 #ifdef OPEN_CDSP_HMX_Q4_INT8
+    g_mt_unpack.active = 0;
     if (g_precache) {
         precache_moe_tensor(src0_1);
         if (src0_2) precache_moe_tensor(src0_2);
@@ -4040,6 +4129,7 @@ int open_cdsp_moe_fused_up_gate_run(struct ggml_tensor *dst) {
     const struct ggml_tensor *src1   = dst->src[2];
     const struct ggml_tensor *ids    = dst->src[3];
 #ifdef OPEN_CDSP_HMX_Q4_INT8
+    g_mt_unpack.active = 0;
     if (g_precache) {
         precache_moe_tensor(src0_1);
         if (src0_2) precache_moe_tensor(src0_2);
