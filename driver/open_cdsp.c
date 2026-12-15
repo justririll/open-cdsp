@@ -855,6 +855,12 @@ static int open_cdsp_release(struct inode *inode, struct file *filp)
 	mutex_lock(&ctx->lock);
 	mutex_lock(&session_lock);
 	cdsp_drain_inflight();
+	/* Flush dirty Hexagon L2 lines (e.g. scr_va / KV-cache) BEFORE unmapping SMMU IOVAs! */
+	if (!idr_is_empty(&ctx->bufs) && !raw_owner && readl(mailbox) == 0x43445350) {
+		u32 inv_res = 0;
+
+		cdsp_cmd(19, 0, 0, 0, &inv_res);
+	}
 	if (owner == ctx) {
 		if (active_pa != CDSP_ARENA_PA && switch_arena(CDSP_ARENA_PA, false))
 			pr_err("open_cdsp: failed to restore arena mapping\n");

@@ -70,8 +70,9 @@ static const uint8_t mf_cv3x3_keep_mask[128] __attribute__((aligned(128))) = {
 #define MF_H16 17
 
 #define MF_OUT_H 135
-#define MF_OUT_BYTES (MF_W2 * MF_OUT_H * 12) /* 388,800 B */
-#define MF_IN_BYTES  (MF_H2 * 4 * BLK)       /* 1,114,112 B */
+#define MF_OUT_BYTES    (MF_W2 * MF_OUT_H * 12) /* FG v2.1: 388,800 B (12 B/cell) */
+#define MF_OUT_BYTES_V3 (MF_W2 * MF_OUT_H * 16) /* FG v3:   518,400 B (16 B/cell, + int8 dRGB) */
+#define MF_IN_BYTES     (MF_H2 * 4 * BLK)       /* 1,114,112 B */
 
 struct mf_stage_info {
    size_t w_off, w_len;
@@ -96,12 +97,14 @@ struct mf_job {
 static struct {
    int init;
    int have_prev;
+   int have_prev_outA;
    int cur_idx;
-   uint8_t *f2[2];   /* 1 x 136 x 240 x 32 = 1,044,480 B */
-   uint8_t *f4[2];   /* 2 x  68 x 120 x 32 =   522,240 B */
-   uint8_t *f8[2];   /* 2 x  34 x  60 x 32 =   130,560 B */
-   uint8_t *p8[2];   /* 1 x  34 x  60 x 32 =    65,280 B */
-   uint8_t *rgb2[2]; /* 136 x 240 x 4      =   130,560 B */
+   uint8_t *f2[2];    /* 1 x 136 x 240 x 32 = 1,044,480 B */
+   uint8_t *f4[2];    /* 2 x  68 x 120 x 32 =   522,240 B */
+   uint8_t *f8[2];    /* 2 x  34 x  60 x 32 =   130,560 B */
+   uint8_t *p8[2];    /* 1 x  34 x  60 x 32 =    65,280 B */
+   uint8_t *rgb2[2];  /* 136 x 240 x 4      =   130,560 B */
+   uint8_t *prev_outA;/* FG v3 temporal state: 1 x 34 x 60 x 32 = 65,280 B */
    uint8_t *blk_a;
    uint8_t *blk_b;
    int16_t *q0B;
@@ -128,11 +131,12 @@ mf_alloc_ddr(void)
       if (!MF.f2[i] || !MF.f4[i] || !MF.f8[i] || !MF.p8[i] || !MF.rgb2[i])
          return 0;
    }
+   MF.prev_outA = memalign(128, (size_t)1 * MF_H8 * MF_W8 * 32);
    MF.blk_a = memalign(128, (size_t)3 * MF_H2 * MF_W2 * 32);
    MF.blk_b = memalign(128, (size_t)1 * MF_H2 * MF_W2 * 32);
    MF.q0B   = memalign(128, (size_t)MF_H4 * MF_W4 * 2 * sizeof(int16_t));
    MF.q1B   = memalign(128, (size_t)MF_H4 * MF_W4 * 2 * sizeof(int16_t));
-   if (!MF.blk_a || !MF.blk_b || !MF.q0B || !MF.q1B)
+   if (!MF.prev_outA || !MF.blk_a || !MF.blk_b || !MF.q0B || !MF.q1B)
       return 0;
    MF.init = 1;
    return 1;
@@ -312,15 +316,18 @@ mf_extract_rgb2_row_from_ring(const uint8_t *r0, uint8_t *rgb2, int y)
    }
 }
 
-/* Fused single-row Level C unpack + final 240x135 output pack (runs on helper while HMX runs!) */
+/* Fused single-row Level C unpack + final 240x135 output pack (runs on helper while HMX runs!)
+ * is_v3 = 0: 12 B/cell (FG v2.1: f0, f1, M/S/Q)
+ * is_v3 = 1: 16 B/cell (FG v3:   f0, f1, M/S/Q, int8 dRGB) */
 static void
-mf_unpack_levC_to_out_row(const uint8_t *out_row, uint8_t *out_base, int y)
+mf_unpack_levC_to_out_row(const uint8_t *out_row, uint8_t *out_base, int y, int is_v3)
 {
    if (y >= MF_OUT_H)
       return;
    const int16_t *q0r = MF.q0B + (size_t)(y >> 1) * MF_W4 * 2;
    const int16_t *q1r = MF.q1B + (size_t)(y >> 1) * MF_W4 * 2;
-   uint32_t *orow = (uint32_t *)out_base + (size_t)y * MF_W2 * 3;
+   const int stride = is_v3 ? 4 : 3;
+   uint32_t *orow = (uint32_t *)out_base + (size_t)y * MF_W2 * stride;
    uint8_t tmp[128] __attribute__((aligned(128)));
    for (int g = 0; g < 4; g++) {
       const HVX_Vector *blk = (const HVX_Vector *)(out_row + (size_t)g * BLK);
@@ -339,11 +346,17 @@ mf_unpack_levC_to_out_row(const uint8_t *out_row, uint8_t *out_base, int y)
             int16_t f0y = (int16_t)(4 * q0r[2 * x4 + 1] + ((int)oc[1] - 128));
             int16_t f1x = (int16_t)(4 * q1r[2 * x4 + 0] + ((int)oc[2] - 128));
             int16_t f1y = (int16_t)(4 * q1r[2 * x4 + 1] + ((int)oc[3] - 128));
-            orow[3 * x + 0] = (uint32_t)(uint16_t)f0x | ((uint32_t)(uint16_t)f0y << 16);
-            orow[3 * x + 1] = (uint32_t)(uint16_t)f1x | ((uint32_t)(uint16_t)f1y << 16);
-            orow[3 * x + 2] = (uint32_t)mf_sig_lut[oc[4]] |
-                              ((uint32_t)mf_sig_lut[oc[5]] << 8) |
-                              ((uint32_t)mf_sig_lut[oc[6]] << 16);
+            uint32_t *cell = orow + stride * x;
+            cell[0] = (uint32_t)(uint16_t)f0x | ((uint32_t)(uint16_t)f0y << 16);
+            cell[1] = (uint32_t)(uint16_t)f1x | ((uint32_t)(uint16_t)f1y << 16);
+            cell[2] = (uint32_t)mf_sig_lut[oc[4]] |
+                      ((uint32_t)mf_sig_lut[oc[5]] << 8) |
+                      ((uint32_t)mf_sig_lut[oc[6]] << 16);
+            if (is_v3) {
+               cell[3] = (uint32_t)(uint8_t)(int8_t)((int)oc[7] - 128) |
+                         ((uint32_t)(uint8_t)(int8_t)((int)oc[8] - 128) << 8) |
+                         ((uint32_t)(uint8_t)(int8_t)((int)oc[9] - 128) << 16);
+            }
          }
       }
    }
@@ -357,6 +370,7 @@ enum {
    MFT_SHIFT,
    MFT_UNPACK,
    MFT_UNPACK_OUT,
+   MFT_UNPACK_OUT_V3,
    MFT_QUIT,
 };
 
@@ -434,7 +448,9 @@ mf_pool_worker(void *arg)
          } else if (t.kind == MFT_UNPACK) {
             mf_unpack_row_from_out(t.src, t.dst, t.y, t.W, t.H, t.G, t.cbs);
          } else if (t.kind == MFT_UNPACK_OUT) {
-            mf_unpack_levC_to_out_row(t.src, t.dst, t.y);
+            mf_unpack_levC_to_out_row(t.src, t.dst, t.y, 0);
+         } else if (t.kind == MFT_UNPACK_OUT_V3) {
+            mf_unpack_levC_to_out_row(t.src, t.dst, t.y, 1);
          }
       }
       if (t.slot >= 0)
@@ -1119,7 +1135,8 @@ mf_run_stage_lagged(struct mf_pool *p, const struct mf_stage_info *st,
             });
          } else {
             mf_submit_slot(p, slot, (struct mf_task){
-               .kind = MFT_UNPACK_OUT, .src = dst, .dst = out_dst, .y = y
+               .kind = (out_mode == 2) ? MFT_UNPACK_OUT_V3 : MFT_UNPACK_OUT,
+               .src = dst, .dst = out_dst, .y = y
             });
          }
       }
@@ -1305,8 +1322,12 @@ run_mf_job(struct mf_job *mj)
 } while (0)
 
    /* ---- 1. Siamese Encoder on NEW frame (slot cur) ---- */
-   if (mj->flags & 1)
+   const int is_v3_rec = (mj->st[5].cb_in[0] >= 10);
+   const int is_v3_out = (mj->out_len >= MF_OUT_BYTES_V3);
+   if (mj->flags & 1) {
       MF.have_prev = 0;
+      MF.have_prev_outA = 0;
+   }
    const int cur = MF.cur_idx;
    const int prv = 1 - cur;
 
@@ -1326,8 +1347,9 @@ run_mf_job(struct mf_job *mj)
    mj->phase[0] = t1 - t_start;
 
    if (!MF.have_prev) {
-      memset(mj->out, 0, MF_OUT_BYTES);
+      memset(mj->out, 0, is_v3_out ? MF_OUT_BYTES_V3 : MF_OUT_BYTES);
       MF.have_prev = 1;
+      MF.have_prev_outA = 0;
       MF.cur_idx = prv;
       mj->usecs = t1 - t_start;
       goto done_join;
@@ -1356,11 +1378,27 @@ run_mf_job(struct mf_job *mj)
             copy32(dr + (size_t)x * 32, sr + (size_t)(x >> 1) * 32);
       }
    }
+   if (is_v3_rec) {
+      uint8_t *dst_rec = blk_a + 9 * p8;
+      if ((mj->flags & 2) && MF.have_prev_outA) {
+         copy_vec(dst_rec, MF.prev_outA, (int)p8);
+      } else {
+         memset(dst_rec, 128, p8);
+         for (size_t i = 0; i < (size_t)MF_H8 * MF_W8; i++)
+            dst_rec[i * 32 + 5] = 0;
+      }
+   }
    uint64_t t2 = HAP_perf_get_time_us();
    mj->phase[1] = t2 - t1;
 
    /* ---- 3. Level A (60x34) ---- */
    RUN_ST_EX(5, blk_a, 0, NULL, blk_b, 0);
+   if (is_v3_rec && (mj->flags & 2)) {
+      copy_vec(MF.prev_outA, blk_b, (int)p8);
+      for (size_t i = 0; i < (size_t)MF_H8 * MF_W8; i++)
+         MF.prev_outA[i * 32 + 5] = 255;
+      MF.have_prev_outA = 1;
+   }
    uint64_t t3 = HAP_perf_get_time_us();
    mj->phase[2] = t3 - t2;
 
@@ -1421,7 +1459,7 @@ run_mf_job(struct mf_job *mj)
    mj->phase[5] = t6 - t5;
 
    /* ---- 7. Level C (240x136) with FUSED helper output pack directly into mj->out! ---- */
-   RUN_ST_EX(7, blk_a, 0, NULL, mj->out, 1);
+   RUN_ST_EX(7, blk_a, 0, NULL, mj->out, is_v3_out ? 2 : 1);
 
    MF.cur_idx = prv;
 
