@@ -742,6 +742,14 @@ static int update_votes(void)
 		if (ret)
 			return ret;
 	}
+	/* DVFS rule: lower Q6 PLL frequency BEFORE dropping NSP rail off TURBO_L1! */
+	if (peak == 0 && cur_pll_l > 0x17 && !raw_owner &&
+	    readl(mailbox + 0x68) == 0x484d5831U) {
+		u32 res = 0;
+
+		if (!cdsp_cmd(16, 0x17, 0, 0, &res))
+			cur_pll_l = 0x17;
+	}
 	open_cdsp_set_nsp_boost(peak != 0);
 	return 0;
 }
@@ -858,12 +866,6 @@ static int open_cdsp_release(struct inode *inode, struct file *filp)
 		raw_owner = NULL;
 	list_del(&ctx->node);
 	clients--;
-	/* Flush any dirty CDSP L1/L2 cache lines BEFORE unmapping SMMU buffers. */
-	if (!idr_is_empty(&ctx->bufs) && !raw_owner && readl(mailbox) == 0x43445350) {
-		u32 res = 0;
-
-		cdsp_cmd(19, 0, 0, 0, &res);
-	}
 	update_votes();
 	if (ctx->arena_cpu) {
 		dma_free_wc(ctx->arena_dev, ctx->arena_size, ctx->arena_cpu, ctx->arena_dma);
@@ -876,14 +878,7 @@ static int open_cdsp_release(struct inode *inode, struct file *filp)
 	}
 	idr_destroy(&ctx->bufs);
 	if (!clients) {
-		/* Keep hmx_ready=true across client closes (HMX stays powered until rproc stop).
-		 * Drop Q6 PLL to idle corner (0x17 = 441.6 MHz) to minimize idle power. */
-		if (cur_pll_l > 0x17 && readl(mailbox + 0x68) == 0x484d5831U) {
-			u32 res = 0;
-
-			if (!cdsp_cmd(16, 0x17, 0, 0, &res))
-				cur_pll_l = 0x17;
-		}
+		/* Keep hmx_ready=true across client closes (HMX stays powered until rproc stop). */
 		for (id = 0; id < CDSP_MAX_CBS; id++) {
 			if (banks.cb_pdev[id])
 				platform_device_unregister(banks.cb_pdev[id]);
@@ -1339,12 +1334,6 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 		buf = idr_remove(&ctx->bufs, handle);
 		if (buf && !buf->is_phys) {
 			mutex_lock(&session_lock);
-			if (!raw_owner && readl(mailbox) == 0x43445350) {
-				u32 res = 0;
-
-				cdsp_drain_inflight();
-				cdsp_cmd(19, 0, 0, 0, &res);
-			}
 			banks.cb_mapped[buf->cb_idx] -= buf->size;
 			mutex_unlock(&session_lock);
 		}

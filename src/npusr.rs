@@ -283,7 +283,7 @@ pub(crate) unsafe fn run_mf_cmd() -> (u32, u32) {
         }
 
         let err = npusr_bare_run_mf(&raw mut call);
-        syncht();
+        asm!("syncht", "l2gcleaninv", "syncht", options(nostack, preserves_flags));
 
         let res = (TELEM_ADDR + 0x500) as *mut u64;
         write_volatile(res.add(0), call.usecs);
@@ -338,7 +338,7 @@ pub(crate) unsafe fn run_nn_cmd() -> (u32, u32) {
             a: ptrs[0], b: ptrs[1], c: ptrs[2], d: ptrs[3], e: ptrs[4], f: ptrs[5],
         };
         let err = ocdsp_nn_exec(&raw const call);
-        syncht();
+        asm!("syncht", "l2gcleaninv", "syncht", options(nostack, preserves_flags));
         (err, op)
     }
 }
