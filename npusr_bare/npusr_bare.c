@@ -116,11 +116,11 @@ static inline uint64_t HAP_perf_get_qtimer_count(void) {
     return ocdsp_read_pcycle();
 }
 static inline uint64_t HAP_perf_qtimer_count_to_us(uint64_t ticks) {
-    /* 1305.6 MHz Q6 clock -> ~1306 pcycles/us */
-    return ticks / 1306ULL;
+    /* 1401.6 MHz Q6 clock (L=0x49) -> ~1402 pcycles/us */
+    return ticks / 1402ULL;
 }
 static inline uint64_t HAP_perf_get_time_us(void) {
-    return ocdsp_read_pcycle() / 1306ULL;
+    return ocdsp_read_pcycle() / 1402ULL;
 }
 
 static inline int power_up(void *ctx) { (void)ctx; return 0; }

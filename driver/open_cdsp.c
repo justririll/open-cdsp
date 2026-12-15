@@ -266,9 +266,9 @@ MODULE_PARM_DESC(legacy_caps, "Report legacy-only caps (features=0, formats 0-3)
 static unsigned int poll_spin_us = 25;
 module_param(poll_spin_us, uint, 0644);
 MODULE_PARM_DESC(poll_spin_us, "Initial cpu_relax spin window (us) before sleeping in cdsp_cmd");
-static unsigned int q6_pll_l = 0x44;
+static unsigned int q6_pll_l = 0x49;
 module_param(q6_pll_l, uint, 0644);
-MODULE_PARM_DESC(q6_pll_l, "Target Q6 PLL L-value (0=keep, 0x44=1305.6 MHz calibrated max)");
+MODULE_PARM_DESC(q6_pll_l, "Target Q6 PLL L-value (0=keep, 0x49=1401.6 MHz verified on TURBO_L1)");
 static u32 cur_pll_l;
 static unsigned int poll_sleep_us = 30;
 module_param(poll_sleep_us, uint, 0644);
@@ -797,7 +797,7 @@ static int begin_job(struct open_cdsp_ctx *ctx, u32 fw, bool *resume)
 			if (!cdsp_hmx_enable())
 				hmx_ready = true;
 		}
-		if (target >= 0x17 && target <= 0x44 && target != cur_pll_l) {
+		if (target >= 0x17 && target <= 0x4E && target != cur_pll_l) {
 			u32 res = 0;
 
 			if (!cdsp_cmd(16, target, 0, 0, &res)) {
