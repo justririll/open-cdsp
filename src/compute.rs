@@ -199,6 +199,166 @@ unsafe fn submit_q4i8_pipelined(count: u32) -> Option<(u32, u32)> {
     }
 }
 
+/// Pipelined execution of `run_len >= 2` consecutive single-bank `NODE_Q4I8` nodes inside `CMD_NN_GRAPH`
+/// (112 B/node at `TELEM_ADDR + 0x800`), overlapping DMA of node `i+1` with HVX compute of node `i`.
+#[inline(never)]
+#[unsafe(link_section = ".kernels")]
+pub(crate) unsafe fn hmx_q4_int8_graph_run(start_idx: u32, run_len: u32) -> bool {
+    if run_len < 2 {
+        return false;
+    }
+    unsafe {
+        for off in 0..run_len {
+            let p = (TELEM_ADDR + 0x800 + (start_idx + off) as usize * 112) as *const u32;
+            let mode = read_volatile(p.add(3));
+            let is_n2 = (mode & 0x200) != 0;
+            let is_prefill = (mode & 0x800) != 0;
+            let n_slots = mode & 0xFF;
+            if is_n2 || is_prefill || n_slots == 0 || n_slots > 4 {
+                return false;
+            }
+            let group16 = (mode & 0x100) != 0;
+            let is_q6 = (mode & 0x400) != 0;
+            let m = read_volatile(p.add(6));
+            let k = read_volatile(p.add(7));
+            if k == 0 || k > 16384 || m == 0 || (m & 31) != 0
+                || (if group16 || is_q6 { (k & 31) != 0 } else { (k & 127) != 0 })
+            {
+                return false;
+            }
+            let ktiles = k / 32;
+            let stride_q4 = if is_q6 { ktiles * 1152 } else if group16 { ktiles * 640 } else { (k / 128) * 2176 };
+            if (m / 32) * stride_q4 > 0x0036_0000 {
+                return false;
+            }
+        }
+
+        crate::npusr::invalidate_vtcm_cache();
+        let desc = 0x8b91_0300 as *mut UdmaDesc0;
+        let wd = &mut *(WORK_DESC_ADDR as *mut WorkDesc);
+        let banks: [u32; 2] = [0x310A_0000, 0x3140_0000];
+        let x_bufs: [u32; 2] = [0x8b92_0000, 0x8b92_8000];
+
+        let map_node_w = |idx: u32, bank_sel: usize| -> (u32, u32) {
+            let p = (TELEM_ADDR + 0x800 + idx as usize * 112) as *const u32;
+            let pa_lo = read_volatile(p.add(1));
+            let pa_hi = read_volatile(p.add(2));
+            let mode = read_volatile(p.add(3));
+            let n_slots = mode & 0xFF;
+            let group16 = (mode & 0x100) != 0;
+            let is_q6 = (mode & 0x400) != 0;
+            let m = read_volatile(p.add(6));
+            let k = read_volatile(p.add(7));
+            let ktiles = k / 32;
+            let stride_q4 = if is_q6 { ktiles * 1152 } else if group16 { ktiles * 640 } else { (k / 128) * 2176 };
+            let total_bytes = (m / 32) * stride_q4;
+            let slot_base = if bank_sel == 0 { 16u32 } else { 20u32 };
+            let va_base = if bank_sel == 0 { 0x4000_0000u32 } else { 0x4400_0000u32 };
+            let mut p_lo = pa_lo & !0x00FF_FFFFu32;
+            let mut p_hi = pa_hi;
+            let mut s = 0u32;
+            while s < n_slots {
+                let va = va_base + (s << 24);
+                let (hi, lo) = make_tlb_pa(va, p_lo, p_hi, PAGE_16M, 0x7, CACHE_L1_L2_WB);
+                tlbw(slot_base + s, hi, lo);
+                let (next_lo, carry) = p_lo.overflowing_add(0x0100_0000);
+                p_lo = next_lo;
+                if carry { p_hi = p_hi.wrapping_add(1); }
+                s += 1;
+            }
+            isync();
+            dma_tlb_sync();
+            (va_base + (pa_lo & 0x00FF_FFFFu32), total_bytes)
+        };
+
+        let stage_x = |x_va: u32, k: u32, dst_x: u32| {
+            let x_vecs = ((k / 32) * 40 + 127) >> 7;
+            asm!(
+                "loop0(2f, {nv})",
+                "2:",
+                "v0 = vmem({s}++#1)",
+                "{{ vmem({d}++#1) = v0 }}:endloop0",
+                nv = in(reg) x_vecs,
+                s = inout(reg) x_va => _,
+                d = inout(reg) dst_x => _,
+                options(nostack),
+            );
+        };
+
+        let p0 = (TELEM_ADDR + 0x800 + start_idx as usize * 112) as *const u32;
+        let mut cur_x_va = read_volatile(p0.add(4));
+        let mut cur_k = read_volatile(p0.add(7));
+        let mut cur_x_buf = x_bufs[0];
+        let (w0_va, w0_bytes) = map_node_w(start_idx, 0);
+        dma_issue(desc, w0_va, w0_bytes, banks[0]);
+        stage_x(cur_x_va, cur_k, cur_x_buf);
+        syncht();
+        dma_wait();
+
+        for off in 0..run_len {
+            let idx = start_idx + off;
+            let p = (TELEM_ADDR + 0x800 + idx as usize * 112) as *const u32;
+            let mode = read_volatile(p.add(3));
+            let y_va = read_volatile(p.add(5));
+            let m = read_volatile(p.add(6));
+            let k = read_volatile(p.add(7));
+            let group16 = (mode & 0x100) != 0;
+            let is_q6 = (mode & 0x400) != 0;
+            let ktiles = k / 32;
+            let k_arg = if group16 || is_q6 { ktiles } else { k / 128 };
+            let tiles = m / 32;
+            let cur_bank = (off & 1) as usize;
+            let next_bank = cur_bank ^ 1;
+
+            let mut next_x_buf = cur_x_buf;
+            let mut next_x_va = cur_x_va;
+            let mut next_k = cur_k;
+            if off + 1 < run_len {
+                let pn = (TELEM_ADDR + 0x800 + (idx + 1) as usize * 112) as *const u32;
+                let (wn_va, wn_bytes) = map_node_w(idx + 1, next_bank);
+                dma_issue(desc, wn_va, wn_bytes, banks[next_bank]);
+                let nx_va = read_volatile(pn.add(4));
+                let nk = read_volatile(pn.add(7));
+                if nx_va != cur_x_va || nk != cur_k {
+                    next_x_buf = if cur_x_buf == x_bufs[0] { x_bufs[1] } else { x_bufs[0] };
+                    stage_x(nx_va, nk, next_x_buf);
+                    next_x_va = nx_va;
+                    next_k = nk;
+                }
+            }
+
+            wd.pa = banks[cur_bank];
+            wd.pb = cur_x_buf;
+            wd.out_va = y_va;
+            wd.n_vecs = k_arg;
+            wd.partials[0] = tiles as i32;
+            wd.partials[1] = 0;
+            wd.op = if is_q6 { 26 } else if group16 { 24 } else { 23 };
+            wd.done.store(0, Ordering::Release);
+            wd.epoch.fetch_add(1, Ordering::Release);
+            if is_q6 {
+                hvx_q6_u8_slice(banks[cur_bank], cur_x_buf, y_va, 0, tiles, ktiles);
+            } else if group16 {
+                hvx_q4_int8_g16_slice(banks[cur_bank], cur_x_buf, y_va, 0, tiles, ktiles);
+            } else {
+                hvx_q4_int8_slice(banks[cur_bank], cur_x_buf, y_va, 0, tiles, k_arg);
+            }
+            while wd.done.load(Ordering::Acquire) < 3 {
+                asm!("pause(#4)", options(nomem, nostack));
+            }
+            if off + 1 < run_len {
+                dma_wait();
+            }
+
+            cur_x_buf = next_x_buf;
+            cur_x_va = next_x_va;
+            cur_k = next_k;
+        }
+        syncht();
+        true
+    }
+}
+
 pub(super) unsafe fn submit(t: *mut Telemetry, cfg: u32, count: u32) -> (u32, u32) {
     if count == 0 || count > 32 {
         return (0xdead_0001, 0);

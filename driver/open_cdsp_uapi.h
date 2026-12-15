@@ -188,6 +188,7 @@ struct open_cdsp_npumf_req {
 #define OPEN_CDSP_NN_DEQUANT_Q4I8  4
 #define OPEN_CDSP_NN_GQA_ATTN      5
 #define OPEN_CDSP_NN_QUANT_Q4I8    6
+#define OPEN_CDSP_NN_DEQUANT_SWIGLU 7
 
 #define OPEN_CDSP_GRAPH_MAX        64
 #define OPEN_CDSP_GRAPH_NODE_NN    0

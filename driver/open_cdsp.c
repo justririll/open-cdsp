@@ -1618,7 +1618,7 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 			return -EOPNOTSUPP;
 		if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
 			return -EFAULT;
-		if (req.op > OPEN_CDSP_NN_QUANT_Q4I8 || !req.n)
+		if (req.op > OPEN_CDSP_NN_DEQUANT_SWIGLU || !req.n)
 			return -EINVAL;
 		mutex_lock(&ctx->lock);
 		for (i = 0; i < 6; i++) {
@@ -1710,7 +1710,7 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 				if (gn->kind == OPEN_CDSP_GRAPH_NODE_NN) {
 					struct open_cdsp_nn_op *op = &gn->u.nn;
 
-					if (op->op > OPEN_CDSP_NN_QUANT_Q4I8 || !op->n) {
+					if (op->op > OPEN_CDSP_NN_DEQUANT_SWIGLU || !op->n) {
 						ret = -EINVAL;
 						break;
 					}

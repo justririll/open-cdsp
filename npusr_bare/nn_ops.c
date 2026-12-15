@@ -393,17 +393,22 @@ static void nn_add(const struct ocdsp_nn_call *c) {
     run_4t(add_worker, c, 0.0f, 0.0f, NULL);
 }
 
-/* ---- 4: 4-thread HVX-staged Dequant Q4I8 ----
+/* ---- 4: 4-thread HVX-staged Dequant Q4I8 (+ optional Q4_K block bias) ----
  * aux0 == 0: c is const float *row_sum (or NULL)
- * aux0 == 1: c is const int32_t *q4i8_wsum (matches llama/open_cdsp_ggml.c directly!) */
+ * aux0 == 1: c is const int32_t *q4i8_wsum (matches llama/open_cdsp_ggml.c directly!)
+ * aux1 > 0:  f is const float *q4i8_bias[n * aux1], e is const float *x_sum[aux1] (Q4_K bias!)
+ * aux1 == 0: if e != NULL, e is const float[2] { x_min, x_scale } from NN_OP_QUANT_Q4I8. */
 static void dequant_worker(void *arg) {
     struct par_arg *pa = (struct par_arg *)arg;
     const int32_t *yi = (const int32_t *)pa->c->a;
     const float *rs   = (const float *)pa->c->b;
     const void *rsum  = (const void *)pa->c->c;
     float *y          = (float *)pa->c->d;
+    const float *xsum = (const float *)pa->c->e;
+    const float *bias = (const float *)pa->c->f;
     uint32_t n = pa->c->n;
     uint32_t i32_sum = pa->c->aux0;
+    uint32_t kb = pa->c->aux1;
     float xs = pa->extra0, xm = pa->extra1;
     uint32_t chunks = (n + 127u) >> 7;
     int32_t bi[128] __attribute__((aligned(128)));
@@ -411,6 +416,11 @@ static void dequant_worker(void *arg) {
     float bsum[128] __attribute__((aligned(128)));
     int32_t bsum_i[128] __attribute__((aligned(128)));
     float by[128] __attribute__((aligned(128)));
+    float xs_loc[512] __attribute__((aligned(128)));
+    int do_bias = (kb > 0u && kb <= 512u && bias && xsum);
+    if (do_bias) {
+        hvx_copy_f32(xs_loc, xsum, kb);
+    }
     for (uint32_t ch = pa->tid; ch < chunks; ch += 4) {
         uint32_t off = ch << 7;
         uint32_t lim = (off + 128u <= n) ? 128u : (n - off);
@@ -428,20 +438,104 @@ static void dequant_worker(void *arg) {
             for (uint32_t i = 0; i < lim; i++)
                 by[i] = ((float)bi[i] * xs) * brs[i];
         }
+        if (do_bias) {
+            for (uint32_t i = 0; i < lim; i++) {
+                const float *wb = bias + (size_t)(off + i) * kb;
+                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                uint32_t j = 0;
+                for (; j + 4u <= kb; j += 4u) {
+                    s0 += wb[j + 0] * xs_loc[j + 0];
+                    s1 += wb[j + 1] * xs_loc[j + 1];
+                    s2 += wb[j + 2] * xs_loc[j + 2];
+                    s3 += wb[j + 3] * xs_loc[j + 3];
+                }
+                float s = (s0 + s1) + (s2 + s3);
+                for (; j < kb; j++) s += wb[j] * xs_loc[j];
+                by[i] += s;
+            }
+        }
         hvx_copy_f32(y + off, by, lim);
     }
 }
 
 static void nn_dequant_q4i8(const struct ocdsp_nn_call *c) {
-    /* If e != NULL, read [x_min, x_scale] dynamically written by NN_OP_QUANT_U8! */
+    /* If aux1 == 0 and e != NULL, read [x_min, x_scale] dynamically written by NN_OP_QUANT_Q4I8. */
     float xs = c->fparam0;
     float xm = c->fparam1;
-    if (c->e) {
+    if (c->aux1 == 0u && c->e) {
         const float *meta = (const float *)c->e;
         xm = meta[0];
         xs = meta[1];
     }
     run_4t(dequant_worker, c, xs, xm, NULL);
+}
+
+/* ---- 7: Fused 4-thread HVX qf32 Dequant(up) + Dequant(gate) + SwiGLU ----
+ * Eliminates 2 extra thread-spawns and all intermediate tmp_u/tmp_g arena writes!
+ *   a: int32_t yi_u[n] (yi_g is at (const int32_t *)((const uint8_t *)a + aux0))
+ *   b: float   rs_u[n] (directly in MAP_USER slab, zero-copy!)
+ *   c: int32_t ws_u[n] (directly in MAP_USER slab, zero-copy!)
+ *   d: float   rs_g[n] (directly in MAP_USER slab, zero-copy!)
+ *   e: int32_t ws_g[n] (directly in MAP_USER slab, zero-copy!)
+ *   f: float   y_out[n] (in arena)
+ *   fparam0 = x_scale, fparam1 = x_min, aux0 = byte stride from yi_u to yi_g. */
+static void dequant_swiglu_worker(void *arg) {
+    struct par_arg *pa = (struct par_arg *)arg;
+    const int32_t *yi_u = (const int32_t *)pa->c->a;
+    const int32_t *yi_g = (const int32_t *)((const uint8_t *)pa->c->a + pa->c->aux0);
+    const float   *rs_u = (const float *)pa->c->b;
+    const int32_t *ws_u = (const int32_t *)pa->c->c;
+    const float   *rs_g = (const float *)pa->c->d;
+    const int32_t *ws_g = (const int32_t *)pa->c->e;
+    float *y            = (float *)pa->c->f;
+    uint32_t n = pa->c->n;
+    float xs = pa->extra0, xm = pa->extra1;
+    uint32_t chunks = (n + 127u) >> 7;
+    int32_t biu[128] __attribute__((aligned(128)));
+    int32_t big[128] __attribute__((aligned(128)));
+    float   brsu[128] __attribute__((aligned(128)));
+    int32_t bwsu[128] __attribute__((aligned(128)));
+    float   brsg[128] __attribute__((aligned(128)));
+    int32_t bwsg[128] __attribute__((aligned(128)));
+    float   bu[128] __attribute__((aligned(128)));
+    float   bg[128] __attribute__((aligned(128)));
+    HVX_Vector v_sign = Q6_V_vsplat_R((int32_t)0x80000000u);
+    HVX_Vector v_one  = Q6_V_vsplat_R((int32_t)f32_bits(1.0f));
+
+    for (uint32_t ch = pa->tid; ch < chunks; ch += 4) {
+        uint32_t off = ch << 7;
+        uint32_t lim = (off + 128u <= n) ? 128u : (n - off);
+        hvx_copy_i32(biu,  yi_u + off, lim);
+        hvx_copy_i32(big,  yi_g + off, lim);
+        hvx_copy_f32(brsu, rs_u + off, lim);
+        hvx_copy_i32(bwsu, ws_u + off, lim);
+        hvx_copy_f32(brsg, rs_g + off, lim);
+        hvx_copy_i32(bwsg, ws_g + off, lim);
+        for (uint32_t i = 0; i < lim; i++) {
+            bu[i] = ((float)biu[i] * xs + (float)bwsu[i] * xm) * brsu[i];
+            bg[i] = ((float)big[i] * xs + (float)bwsg[i] * xm) * brsg[i];
+        }
+        uint32_t nv = lim >> 5;
+        HVX_Vector *vg = (HVX_Vector *)bg;
+        const HVX_Vector *vu = (const HVX_Vector *)bu;
+        for (uint32_t v = 0; v < nv; v++) {
+            HVX_Vector g = vg[v];
+            HVX_Vector neg_g = Q6_V_vxor_VV(g, v_sign);
+            HVX_Vector denom = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(v_one, hvx_expf_qf32(neg_g)));
+            HVX_Vector sig = hvx_rcpf_sf(denom);
+            HVX_Vector silu = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(g, sig));
+            vg[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(silu, vu[v]));
+        }
+        for (uint32_t i = nv << 5; i < lim; i++) {
+            float g = bg[i];
+            bg[i] = (g / (1.0f + fast_expf(-g))) * bu[i];
+        }
+        hvx_copy_f32(y + off, bg, lim);
+    }
+}
+
+static void nn_dequant_swiglu(const struct ocdsp_nn_call *c) {
+    run_4t(dequant_swiglu_worker, c, c->fparam0, c->fparam1, NULL);
 }
 
 /* ---- 5: 4-thread FlashDecoding GQA Attention (L1D cached q/o + cached KV-cache) ---- */
@@ -790,7 +884,8 @@ uint32_t ocdsp_nn_exec(const struct ocdsp_nn_call *c) {
         case 3: nn_add(c);          return 0;
         case 4: nn_dequant_q4i8(c); return 0;
         case 5: nn_gqa_attn(c);     return 0;
-        case 6: nn_quant_q4i8(c);   return 0;
-        default:                    return 0xdead0001u;
+        case 6: nn_quant_q4i8(c);    return 0;
+        case 7: nn_dequant_swiglu(c); return 0;
+        default:                     return 0xdead0001u;
     }
 }

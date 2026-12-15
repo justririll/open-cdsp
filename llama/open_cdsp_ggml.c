@@ -234,9 +234,12 @@ typedef struct {
     int         q4i8_slab_idx;   /* -1 until lazily repacked for Q4->INT8 HMX decode */
     size_t      q4i8_slab_off;
     size_t      q4i8_total_bytes;
-    float      *q4i8_row_scale;  /* M floats: D_row[r] / 255.0f */
-    int32_t    *q4i8_wsum;       /* M int32_t: sum_k mb * q_s for u8 zero-point */
-    float      *q4i8_bias;       /* NULL for Q4_0/Q3_K; M * (k_pad/32) floats (8*d - m) for Q4_K/Q4_1 */
+    float      *q4i8_row_scale;  /* M floats: D_row[r] / 255.0f (in MAP_USER slab, zero-copy!) */
+    int32_t    *q4i8_wsum;       /* M int32_t: sum_k mb * q_s for u8 zero-point (in slab) */
+    float      *q4i8_bias;       /* NULL for Q4_0/Q3_K; M * (k_pad/32) floats in slab for Q4_K */
+    size_t      q4i8_rs_off;     /* slab byte offset of q4i8_row_scale */
+    size_t      q4i8_ws_off;     /* slab byte offset of q4i8_wsum */
+    size_t      q4i8_bias_off;   /* slab byte offset of q4i8_bias */
     int         q4i8_group16;    /* 1 for Q3_K (16-element scales packed in v_mb lo/hi u16) */
     int         q4i8_q6;         /* 1 for Q6_K (16-element u8x8 tiles, 1152 B/tile) */
 } ocdsp_wgt_t;
@@ -1720,23 +1723,29 @@ static int ensure_q4i8_wgt_ex(ocdsp_wgt_t *w, int pre_sidx, size_t pre_soff, int
     size_t total = is_q6k ? (size_t)nb * kb * 1152ULL
                  : is_q3k ? (size_t)nb * kb * 640ULL
                           : (size_t)nb * kg * 2176ULL;
+    int need_bias = !is_q3k && !is_q6k && (w->affine || w->is_q4k);
+    size_t total_al  = (total + 127ULL) & ~127ULL;
+    size_t rs_bytes  = ((size_t)w->m * sizeof(float) + 127ULL) & ~127ULL;
+    size_t ws_bytes  = ((size_t)w->m * sizeof(int32_t) + 127ULL) & ~127ULL;
+    size_t bs_bytes  = need_bias ? (((size_t)w->m * kb * sizeof(float) + 127ULL) & ~127ULL) : 0ULL;
+    size_t alloc_sz  = total_al + rs_bytes + ws_bytes + bs_bytes;
     int sidx = pre_sidx;
     size_t soff = pre_soff;
-    if (sidx < 0 && alloc_in_slab(total, &sidx, &soff) != 0) {
+    if (sidx < 0 && alloc_in_slab(alloc_sz, &sidx, &soff) != 0) {
         w->q4i8_slab_idx = -2;
         return -1;
     }
-    float *row_scale = (float *)malloc((size_t)w->m * sizeof(float));
-    int32_t *wsum = (int32_t *)calloc((size_t)w->m, sizeof(int32_t));
-    int need_bias = !is_q3k && !is_q6k && (w->affine || w->is_q4k);
-    float *q4i8_bias = need_bias ? (float *)calloc((size_t)w->m * kb, sizeof(float)) : NULL;
-    if (!row_scale || !wsum || (need_bias && !q4i8_bias)) {
-        free(row_scale);
-        free(wsum);
-        free(q4i8_bias);
-        w->q4i8_slab_idx = -2;
-        return -1;
-    }
+    size_t rs_off   = soff + total_al;
+    size_t ws_off   = rs_off + rs_bytes;
+    size_t bias_off = ws_off + ws_bytes;
+    float   *row_scale = (float *)(g_slabs[sidx].host_ptr + rs_off);
+    int32_t *wsum      = (int32_t *)(g_slabs[sidx].host_ptr + ws_off);
+    float   *q4i8_bias = need_bias ? (float *)(g_slabs[sidx].host_ptr + bias_off) : NULL;
+    memset(wsum, 0, (size_t)w->m * sizeof(int32_t));
+    if (q4i8_bias) memset(q4i8_bias, 0, (size_t)w->m * kb * sizeof(float));
+    w->q4i8_rs_off   = rs_off;
+    w->q4i8_ws_off   = ws_off;
+    w->q4i8_bias_off = need_bias ? bias_off : 0;
     uint8_t *dst_q4i8 = g_slabs[sidx].host_ptr + soff;
     if (is_q6k) {
         const uint8_t *src_q6 = (const uint8_t *)w->src_key;
@@ -2141,6 +2150,12 @@ static void precache_moe_tensor(const struct ggml_tensor *src0) {
     size_t total = is_q6k ? (size_t)nb * kb * 1152ULL
                  : is_q3k ? (size_t)nb * kb * 640ULL
                           : (size_t)nb * kg * 2176ULL;
+    int need_bias = !is_q3k && !is_q6k && is_q4k;
+    size_t total_al  = (total + 127ULL) & ~127ULL;
+    size_t rs_bytes  = ((size_t)m * sizeof(float) + 127ULL) & ~127ULL;
+    size_t ws_bytes  = ((size_t)m * sizeof(int32_t) + 127ULL) & ~127ULL;
+    size_t bs_bytes  = need_bias ? (((size_t)m * kb * sizeof(float) + 127ULL) & ~127ULL) : 0ULL;
+    size_t alloc_sz  = total_al + rs_bytes + ws_bytes + bs_bytes;
     struct precache_task *tasks = (struct precache_task *)malloc((size_t)n_exp * sizeof(*tasks));
     if (!tasks) return;
     uint8_t touched[MAX_SLABS];
@@ -2149,6 +2164,7 @@ static void precache_moe_tensor(const struct ggml_tensor *src0) {
 
     for (int e = 0; e < n_exp; e++) {
         if (g_num_wgts >= MAX_WGT_CACHE) break;
+        if ((e & 31) == 0 && get_mem_available_bytes() < (4ULL << 30)) break;
         const void *ptr = (const char *)src0->data + (size_t)e * src0->nb[2];
         uint32_t slot = wgt_hash_key(ptr, m, k);
         int found = 0;
@@ -2165,7 +2181,7 @@ static void precache_moe_tensor(const struct ggml_tensor *src0) {
         if (found) continue;
         int sidx = -1;
         size_t soff = 0;
-        if (alloc_in_slab(total, &sidx, &soff) != 0) break;
+        if (alloc_in_slab(alloc_sz, &sidx, &soff) != 0) break;
         int idx = g_num_wgts++;
         ocdsp_wgt_t *w = &g_wgts[idx];
         memset(w, 0, sizeof(*w));
@@ -3606,77 +3622,117 @@ static int grouped_decode(const struct ggml_tensor *up, const struct ggml_tensor
     struct timespec begin, end;
     clock_gettime(CLOCK_MONOTONIC, &begin);
 #if defined(OPEN_CDSP_IOC_NN_GRAPH) && defined(OPEN_CDSP_HMX_Q4_INT8)
-    /* Single-doorbell fused MoE (up + gate + Dequant + HVX SwiGLU) 100% on NPU!
-     * Fires automatically on Qwen4-35B-A3B Q3_K routed experts (8*5=40 nodes) and Q4_0 shared_gate (5 nodes). */
-    if (g_nn_graph && q4i8 && fused && miss_cnt == 0 && swiglu_limit(dst) == 0.0f &&
-        (uint64_t)total_routes * 5ULL <= OPEN_CDSP_GRAPH_MAX) {
+    /* Single-doorbell pipelined NN_GRAPH (zero-copy slab row_scale/wsum/bias, DMA-pipelined Q4I8!):
+     * - fused == 1 (up+gate): ALL 2*routes NODE_Q4I8 FIRST (DMA-pipelined!) + routes DEQUANT_SWIGLU (24 nodes for 8 experts).
+     * - fused == 0 (down):    ALL routes NODE_Q4I8 FIRST (DMA-pipelined!) + routes DEQUANT_Q4I8 (+ Q4_K bias on NPU, 16 nodes!). */
+    if (g_nn_graph && q4i8 && miss_cnt == 0 && (!fused || swiglu_limit(dst) == 0.0f) &&
+        (uint64_t)total_routes * (fused ? 3ULL : 2ULL) <= OPEN_CDSP_GRAPH_MAX) {
         int can_graph = 1;
         uint32_t stride_f = (m * 4u + 127u) & ~127u;
-        if ((uint64_t)CDSP_Y_OFF + (uint64_t)total_routes * 9ULL * stride_f > (uint64_t)(16u * 1024u * 1024u))
-            can_graph = 0;
+        uint32_t kb_max = 0;
         for (uint32_t idx = 0; can_graph && idx < total_routes; idx++) {
-            if (!route_hit[idx] || weights[idx * 2]->q4i8_bias || weights[idx * 2 + 1]->q4i8_bias)
+            if (!route_hit[idx]) { can_graph = 0; break; }
+            if (fused && (weights[idx * 2]->q4i8_bias || weights[idx * 2 + 1]->q4i8_bias))
                 can_graph = 0;
+            if (!fused && weights[idx]->q4i8_bias) {
+                uint32_t kb_i = weights[idx]->k_pad >> 5;
+                if (kb_i > 512u) can_graph = 0;
+                if (kb_i > kb_max) kb_max = kb_i;
+            }
         }
+        uint32_t xsum_stride = ((kb_max * 4u) + 127u) & ~127u;
+        uint64_t arena_need = (uint64_t)CDSP_Y_OFF +
+            (uint64_t)total_routes * (fused ? 3ULL : 2ULL) * stride_f +
+            (uint64_t)x_pack_cnt * xsum_stride;
+        if (arena_need > (uint64_t)(16u * 1024u * 1024u)) can_graph = 0;
+
         if (can_graph) {
             static struct open_cdsp_graph ng;
             memset(&ng, 0, sizeof(ng));
             uint32_t a_cur = CDSP_Y_OFF;
+            uint32_t yi_offs[OPEN_CDSP_QUEUE_MAX];
             uint32_t out_offs[OPEN_CDSP_QUEUE_MAX];
+            uint32_t xsum_offs[OPEN_CDSP_QUEUE_MAX];
+
+            if (!fused && kb_max > 0) {
+                for (uint32_t xi = 0; xi < x_pack_cnt; xi++) {
+                    xsum_offs[xi] = a_cur;
+                    a_cur += xsum_stride;
+                    memcpy(g_arena + xsum_offs[xi], q4_xsum[xi], (size_t)kb_max * sizeof(float));
+                }
+            }
+
+            /* Phase 1: Emit ALL NODE_Q4I8 nodes consecutively so firmware pipelines DMA/HVX across VTCM banks! */
             for (uint32_t idx = 0; idx < total_routes; idx++) {
                 uint32_t jb = (uint32_t)job_base[idx];
+                yi_offs[idx] = a_cur;
+                if (fused) {
+                    a_cur += stride_f * 2u; /* [yi_u, yi_g] contiguous for DEQUANT_SWIGLU! */
+                    struct open_cdsp_graph_node *n0 = &ng.nodes[ng.count++];
+                    n0->kind = OPEN_CDSP_GRAPH_NODE_Q4I8;
+                    n0->u.mm = queue.jobs[jb];
+                    n0->u.mm.y_offset = yi_offs[idx];
+
+                    struct open_cdsp_graph_node *n1 = &ng.nodes[ng.count++];
+                    n1->kind = OPEN_CDSP_GRAPH_NODE_Q4I8;
+                    n1->u.mm = queue.jobs[jb + 1];
+                    n1->u.mm.y_offset = yi_offs[idx] + stride_f;
+                } else {
+                    a_cur += stride_f;
+                    struct open_cdsp_graph_node *n0 = &ng.nodes[ng.count++];
+                    n0->kind = OPEN_CDSP_GRAPH_NODE_Q4I8;
+                    n0->u.mm = queue.jobs[jb];
+                    n0->u.mm.y_offset = yi_offs[idx];
+                }
+            }
+
+            /* Phase 2: Emit fused DEQUANT_SWIGLU (fused=1) or DEQUANT_Q4I8+bias (fused=0) reading zero-copy slabs! */
+            for (uint32_t idx = 0; idx < total_routes; idx++) {
                 uint32_t xi = x_slot[idx];
-                ocdsp_wgt_t *wu = weights[idx * 2];
-                ocdsp_wgt_t *wg = weights[idx * 2 + 1];
-                uint32_t yi_u = a_cur; a_cur += stride_f;
-                uint32_t yi_g = a_cur; a_cur += stride_f;
-                uint32_t rs_u = a_cur; a_cur += stride_f;
-                uint32_t ws_u = a_cur; a_cur += stride_f;
-                uint32_t rs_g = a_cur; a_cur += stride_f;
-                uint32_t ws_g = a_cur; a_cur += stride_f;
-                uint32_t tu   = a_cur; a_cur += stride_f;
-                uint32_t tg   = a_cur; a_cur += stride_f;
-                uint32_t yout = a_cur; a_cur += stride_f;
+                uint32_t yout = a_cur;
+                a_cur += stride_f;
                 out_offs[idx] = yout;
 
-                memcpy(g_arena + rs_u, wu->q4i8_row_scale, (size_t)m * sizeof(float));
-                memcpy(g_arena + ws_u, wu->q4i8_wsum,      (size_t)m * sizeof(int32_t));
-                memcpy(g_arena + rs_g, wg->q4i8_row_scale, (size_t)m * sizeof(float));
-                memcpy(g_arena + ws_g, wg->q4i8_wsum,      (size_t)m * sizeof(int32_t));
-
-                struct open_cdsp_graph_node *n0 = &ng.nodes[ng.count++];
-                n0->kind = OPEN_CDSP_GRAPH_NODE_Q4I8;
-                n0->u.mm = queue.jobs[jb];
-                n0->u.mm.y_offset = yi_u;
-
-                struct open_cdsp_graph_node *n1 = &ng.nodes[ng.count++];
-                n1->kind = OPEN_CDSP_GRAPH_NODE_Q4I8;
-                n1->u.mm = queue.jobs[jb + 1];
-                n1->u.mm.y_offset = yi_g;
-
-                struct open_cdsp_graph_node *n2 = &ng.nodes[ng.count++];
-                n2->kind = OPEN_CDSP_GRAPH_NODE_NN;
-                n2->u.nn = (struct open_cdsp_nn_op){
-                    .op = OPEN_CDSP_NN_DEQUANT_Q4I8, .n = m, .aux0 = 1,
-                    .fparam0 = ocdsp_f2u(q4_xscale[xi]), .fparam1 = ocdsp_f2u(q4_xmin[xi]),
-                    .bufs = { {0, yi_u, m * 4u, 0}, {0, rs_u, m * 4u, 0}, {0, ws_u, m * 4u, 0}, {0, tu, m * 4u, 0} },
-                };
-
-                struct open_cdsp_graph_node *n3 = &ng.nodes[ng.count++];
-                n3->kind = OPEN_CDSP_GRAPH_NODE_NN;
-                n3->u.nn = (struct open_cdsp_nn_op){
-                    .op = OPEN_CDSP_NN_DEQUANT_Q4I8, .n = m, .aux0 = 1,
-                    .fparam0 = ocdsp_f2u(q4_xscale[xi]), .fparam1 = ocdsp_f2u(q4_xmin[xi]),
-                    .bufs = { {0, yi_g, m * 4u, 0}, {0, rs_g, m * 4u, 0}, {0, ws_g, m * 4u, 0}, {0, tg, m * 4u, 0} },
-                };
-
-                struct open_cdsp_graph_node *n4 = &ng.nodes[ng.count++];
-                n4->kind = OPEN_CDSP_GRAPH_NODE_NN;
-                n4->u.nn = (struct open_cdsp_nn_op){
-                    .op = OPEN_CDSP_NN_SWIGLU, .n = m,
-                    .bufs = { {0, tg, m * 4u, 0}, {0, tu, m * 4u, 0}, {0}, {0, yout, m * 4u, 0} },
-                };
+                if (fused) {
+                    ocdsp_wgt_t *wu = weights[idx * 2];
+                    ocdsp_wgt_t *wg = weights[idx * 2 + 1];
+                    uint32_t hu = g_slabs[wu->q4i8_slab_idx].handle;
+                    uint32_t hg = g_slabs[wg->q4i8_slab_idx].handle;
+                    struct open_cdsp_graph_node *nn = &ng.nodes[ng.count++];
+                    nn->kind = OPEN_CDSP_GRAPH_NODE_NN;
+                    nn->u.nn = (struct open_cdsp_nn_op){
+                        .op = OPEN_CDSP_NN_DEQUANT_SWIGLU, .n = m, .aux0 = stride_f,
+                        .fparam0 = ocdsp_f2u(q4_xscale[xi]), .fparam1 = ocdsp_f2u(q4_xmin[xi]),
+                        .bufs = {
+                            {0,  yi_offs[idx],              m * 4u, 0},
+                            {hu, (uint32_t)wu->q4i8_rs_off, m * 4u, 0},
+                            {hu, (uint32_t)wu->q4i8_ws_off, m * 4u, 0},
+                            {hg, (uint32_t)wg->q4i8_rs_off, m * 4u, 0},
+                            {hg, (uint32_t)wg->q4i8_ws_off, m * 4u, 0},
+                            {0,  yout,                      m * 4u, 0},
+                        },
+                    };
+                } else {
+                    ocdsp_wgt_t *wu = weights[idx];
+                    uint32_t hu = g_slabs[wu->q4i8_slab_idx].handle;
+                    uint32_t kb_i = wu->q4i8_bias ? (wu->k_pad >> 5) : 0u;
+                    struct open_cdsp_graph_node *nn = &ng.nodes[ng.count++];
+                    nn->kind = OPEN_CDSP_GRAPH_NODE_NN;
+                    nn->u.nn = (struct open_cdsp_nn_op){
+                        .op = OPEN_CDSP_NN_DEQUANT_Q4I8, .n = m, .aux0 = 1, .aux1 = kb_i,
+                        .fparam0 = ocdsp_f2u(q4_xscale[xi]), .fparam1 = ocdsp_f2u(q4_xmin[xi]),
+                        .bufs = {
+                            {0,  yi_offs[idx],                m * 4u, 0},
+                            {hu, (uint32_t)wu->q4i8_rs_off,   m * 4u, 0},
+                            {hu, (uint32_t)wu->q4i8_ws_off,   m * 4u, 0},
+                            {0,  yout,                        m * 4u, 0},
+                            {0,  kb_i ? xsum_offs[xi] : 0u,   kb_i * 4u, 0},
+                            {hu, (uint32_t)wu->q4i8_bias_off, kb_i ? m * kb_i * 4u : 0u, 0},
+                        },
+                    };
+                }
             }
+
             if (ioctl(g_fd, OPEN_CDSP_IOC_NN_GRAPH, &ng) == 0 && ng.completed == ng.count) {
                 clock_gettime(CLOCK_MONOTONIC, &end);
                 for (uint32_t t = 0; t < n_tok; t++) {

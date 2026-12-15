@@ -363,7 +363,8 @@ pub(crate) unsafe fn run_nn_graph_cmd(count: u32) -> (u32, u32) {
     }
     unsafe {
         let mut need_l2_flush = false;
-        for i in 0..count {
+        let mut i = 0u32;
+        while i < count {
             let node = (TELEM_ADDR + 0x800 + (i as usize) * 112) as *const u32;
             let kind = read_volatile(node.add(0));
             if kind == 0 {
@@ -377,7 +378,21 @@ pub(crate) unsafe fn run_nn_graph_cmd(count: u32) -> (u32, u32) {
                     }
                     return (err, i);
                 }
+                i += 1;
             } else if kind == 1 {
+                // Scan consecutive NODE_Q4I8 run and pipeline DMA/HVX across VTCM banks A/B!
+                let mut end = i + 1;
+                while end < count {
+                    let next_node = (TELEM_ADDR + 0x800 + (end as usize) * 112) as *const u32;
+                    if read_volatile(next_node.add(0)) != 1 {
+                        break;
+                    }
+                    end += 1;
+                }
+                if end - i >= 2 && crate::compute::hmx_q4_int8_graph_run(i, end - i) {
+                    i = end;
+                    continue;
+                }
                 let pa_lo = read_volatile(node.add(1));
                 let pa_hi = read_volatile(node.add(2));
                 let mode = read_volatile(node.add(3));
@@ -398,6 +413,7 @@ pub(crate) unsafe fn run_nn_graph_cmd(count: u32) -> (u32, u32) {
                     }
                     return (r0, i);
                 }
+                i += 1;
             } else {
                 return (0xdead_0001, i);
             }
