@@ -3950,10 +3950,12 @@ static int grouped_decode(const struct ggml_tensor *up, const struct ggml_tensor
         g_mt_unpack.limit = fused ? swiglu_limit(dst) : 0.0f;
         g_mt_unpack.ids = ids;
         g_mt_unpack.dst = dst;
+        uint32_t kb_xsum = (k >> 5);
+        if (kb_xsum > 512u) kb_xsum = 512u;
         for (uint32_t xi = 0; xi < x_pack_cnt; xi++) {
             g_mt_unpack.xmin[xi] = q4_xmin[xi];
             g_mt_unpack.xscale[xi] = q4_xscale[xi];
-            memcpy(g_mt_unpack.xsum[xi], q4_xsum[xi], (size_t)(weights[0]->k_pad >> 5) * sizeof(float));
+            memcpy(g_mt_unpack.xsum[xi], q4_xsum[xi], (size_t)kb_xsum * sizeof(float));
         }
         for (uint32_t idx = 0; idx < total_routes; idx++) {
             g_mt_unpack.route_hit[idx] = (uint8_t)route_hit[idx];
