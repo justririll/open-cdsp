@@ -103,7 +103,7 @@ struct open_cdsp_sync_req {
 static int g_api;
 static int g_short, g_affine, g_q8_batch, g_group16, g_q8_affine, g_group16_affine;
 static int g_pipeline;
-static int g_q6_mode, g_shared_plane, g_hmx_decode, g_q4_int8;
+static int g_q6_mode, g_shared_plane, g_hmx_decode, g_q4_int8, g_precache;
 static int g_codecode = 0, g_split_pct = 25, g_codecode_min_m = 4096;
 static uint64_t decode_codecode = 0, decode_q4i8 = 0;
 static uint64_t decode_dense, decode_queued;
@@ -529,6 +529,9 @@ static int open_cdsp_init(void) {
             const char *q4i8 = getenv("OPEN_CDSP_Q4_INT8");
             if (q4i8 && q4i8[0] == '1' && (caps.formats & (1U << OPEN_CDSP_HMX_Q4_INT8)))
                 g_q4_int8 = 1;
+            const char *pc = getenv("OPEN_CDSP_PRECACHE");
+            if (pc && pc[0] == '1')
+                g_precache = 1;
 #endif
 #ifdef OPEN_CDSP_Q8_BATCH
             g_q8_batch = !!(caps.formats & (1U << OPEN_CDSP_Q8_BATCH));
@@ -1700,7 +1703,7 @@ static int ensure_hmx_wgt(ocdsp_wgt_t *w) {
 /* Lazily repack Q4_SUPER weights into 640-byte Q4->INT8 HMX tiles (0.625 B/weight):
  *   vec 0 (128 B): unsigned scale multiplier m_{r,b} = round(255 * |d_{r,b}| / D_row[r])
  *   vec 1..4 (512 B): 4 packed signed-nibble vectors for the 18-packet HVX unpacker. */
-static int ensure_q4i8_wgt(ocdsp_wgt_t *w) {
+static int ensure_q4i8_wgt_ex(ocdsp_wgt_t *w, int pre_sidx, size_t pre_soff, int do_sync) {
     if (w->q4i8_slab_idx >= 0) return 0;
     if (w->q4i8_slab_idx == -2) return -1;
     int is_q3k = (w->src_type == GGML_TYPE_Q3_K);
@@ -1717,9 +1720,9 @@ static int ensure_q4i8_wgt(ocdsp_wgt_t *w) {
     size_t total = is_q6k ? (size_t)nb * kb * 1152ULL
                  : is_q3k ? (size_t)nb * kb * 640ULL
                           : (size_t)nb * kg * 2176ULL;
-    int sidx = -1;
-    size_t soff = 0;
-    if (alloc_in_slab(total, &sidx, &soff) != 0) {
+    int sidx = pre_sidx;
+    size_t soff = pre_soff;
+    if (sidx < 0 && alloc_in_slab(total, &sidx, &soff) != 0) {
         w->q4i8_slab_idx = -2;
         return -1;
     }
@@ -1805,8 +1808,10 @@ static int ensure_q4i8_wgt(ocdsp_wgt_t *w) {
                 }
             }
         }
-        struct open_cdsp_sync_req sreq = { g_slabs[sidx].handle, OPEN_CDSP_SYNC_FOR_DEVICE };
-        ioctl(g_fd, OPEN_CDSP_IOC_SYNC_BUF, &sreq);
+        if (do_sync) {
+            struct open_cdsp_sync_req sreq = { g_slabs[sidx].handle, OPEN_CDSP_SYNC_FOR_DEVICE };
+            ioctl(g_fd, OPEN_CDSP_IOC_SYNC_BUF, &sreq);
+        }
         w->q4i8_slab_idx    = sidx;
         w->q4i8_slab_off    = soff;
         w->q4i8_total_bytes = total;
@@ -1884,8 +1889,10 @@ static int ensure_q4i8_wgt(ocdsp_wgt_t *w) {
                 }
             }
         }
-        struct open_cdsp_sync_req sreq = { g_slabs[sidx].handle, OPEN_CDSP_SYNC_FOR_DEVICE };
-        ioctl(g_fd, OPEN_CDSP_IOC_SYNC_BUF, &sreq);
+        if (do_sync) {
+            struct open_cdsp_sync_req sreq = { g_slabs[sidx].handle, OPEN_CDSP_SYNC_FOR_DEVICE };
+            ioctl(g_fd, OPEN_CDSP_IOC_SYNC_BUF, &sreq);
+        }
         w->q4i8_slab_idx    = sidx;
         w->q4i8_slab_off    = soff;
         w->q4i8_total_bytes = total;
@@ -1988,8 +1995,10 @@ static int ensure_q4i8_wgt(ocdsp_wgt_t *w) {
                 }
             }
         }
-        struct open_cdsp_sync_req sreq = { g_slabs[sidx].handle, OPEN_CDSP_SYNC_FOR_DEVICE };
-        ioctl(g_fd, OPEN_CDSP_IOC_SYNC_BUF, &sreq);
+        if (do_sync) {
+            struct open_cdsp_sync_req sreq = { g_slabs[sidx].handle, OPEN_CDSP_SYNC_FOR_DEVICE };
+            ioctl(g_fd, OPEN_CDSP_IOC_SYNC_BUF, &sreq);
+        }
         w->q4i8_slab_idx    = sidx;
         w->q4i8_slab_off    = soff;
         w->q4i8_total_bytes = total;
@@ -2070,8 +2079,10 @@ static int ensure_q4i8_wgt(ocdsp_wgt_t *w) {
             }
         }
     }
-    struct open_cdsp_sync_req sreq = { g_slabs[sidx].handle, OPEN_CDSP_SYNC_FOR_DEVICE };
-    ioctl(g_fd, OPEN_CDSP_IOC_SYNC_BUF, &sreq);
+    if (do_sync) {
+        struct open_cdsp_sync_req sreq = { g_slabs[sidx].handle, OPEN_CDSP_SYNC_FOR_DEVICE };
+        ioctl(g_fd, OPEN_CDSP_IOC_SYNC_BUF, &sreq);
+    }
     w->q4i8_slab_idx    = sidx;
     w->q4i8_slab_off    = soff;
     w->q4i8_total_bytes = total;
@@ -2079,6 +2090,126 @@ static int ensure_q4i8_wgt(ocdsp_wgt_t *w) {
     w->q4i8_wsum        = wsum;
     w->q4i8_bias        = q4i8_bias;
     return 0;
+}
+
+static int ensure_q4i8_wgt(ocdsp_wgt_t *w) {
+    return ensure_q4i8_wgt_ex(w, -1, 0, 1);
+}
+
+/* OPEN_CDSP_PRECACHE=1: 8-thread parallel pre-repack of all MoE experts of a 3D tensor
+ * on first touch, with 1 SYNC_BUF per 64 MB slab instead of per-expert lazy repacking. */
+struct precache_task {
+    ocdsp_wgt_t *w;
+    int          sidx;
+    size_t       soff;
+};
+struct precache_warg {
+    struct precache_task *tasks;
+    int count;
+    int tid;
+    int nth;
+};
+static void *precache_worker(void *arg) {
+    struct precache_warg *wa = (struct precache_warg *)arg;
+    for (int i = wa->tid; i < wa->count; i += wa->nth) {
+        ensure_q4i8_wgt_ex(wa->tasks[i].w, wa->tasks[i].sidx, wa->tasks[i].soff, 0);
+    }
+    return NULL;
+}
+
+static void precache_moe_tensor(const struct ggml_tensor *src0) {
+    static const void *seen[512];
+    static int n_seen = 0;
+    if (!g_precache || !g_q4_int8 || !g_api || !src0 || src0->ne[2] <= 1) return;
+    for (int i = 0; i < n_seen; i++) {
+        if (seen[i] == src0->data) return;
+    }
+    if (n_seen < 512) seen[n_seen++] = src0->data;
+
+    enum ggml_type type = src0->type;
+    uint32_t m = (uint32_t)src0->ne[1];
+    uint32_t k = (uint32_t)src0->ne[0];
+    int n_exp = (int)src0->ne[2];
+    int is_q3k = (type == GGML_TYPE_Q3_K);
+    int is_q6k = (type == GGML_TYPE_Q6_K);
+    int is_q4k = (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q4_1);
+    if ((type != GGML_TYPE_Q4_0 && type != GGML_TYPE_Q4_K && !is_q3k && !is_q6k) ||
+        (m & 31U) || (k & 127U) || k > 16384U || ((is_q3k || is_q6k) && (k & 255U)))
+        return;
+
+    uint32_t nb = m >> 5, kb = k >> 5, kg = k >> 7;
+    size_t total = is_q6k ? (size_t)nb * kb * 1152ULL
+                 : is_q3k ? (size_t)nb * kb * 640ULL
+                          : (size_t)nb * kg * 2176ULL;
+    struct precache_task *tasks = (struct precache_task *)malloc((size_t)n_exp * sizeof(*tasks));
+    if (!tasks) return;
+    uint8_t touched[MAX_SLABS];
+    memset(touched, 0, sizeof(touched));
+    int count = 0;
+
+    for (int e = 0; e < n_exp; e++) {
+        if (g_num_wgts >= MAX_WGT_CACHE) break;
+        const void *ptr = (const char *)src0->data + (size_t)e * src0->nb[2];
+        uint32_t slot = wgt_hash_key(ptr, m, k);
+        int found = 0;
+        for (uint32_t probe = 0; probe < WGT_HT_SIZE; probe++) {
+            int32_t entry = g_wgt_ht[(slot + probe) & WGT_HT_MASK];
+            if (entry == 0) break;
+            ocdsp_wgt_t *cand = &g_wgts[entry - 1];
+            if (cand->src_key == ptr && cand->src_type == type &&
+                cand->src_stride == src0->nb[1] && cand->m == m && cand->k_orig == k) {
+                found = 1;
+                break;
+            }
+        }
+        if (found) continue;
+        int sidx = -1;
+        size_t soff = 0;
+        if (alloc_in_slab(total, &sidx, &soff) != 0) break;
+        int idx = g_num_wgts++;
+        ocdsp_wgt_t *w = &g_wgts[idx];
+        memset(w, 0, sizeof(*w));
+        w->src_key       = ptr;
+        w->src_type      = type;
+        w->src_stride    = src0->nb[1];
+        w->slab_idx      = -1;
+        w->m             = m;
+        w->k_orig        = k;
+        w->k_pad         = k;
+        w->cmd_op        = CMD_MATVEC_Q4_SUPER;
+        w->is_q4k        = is_q4k;
+        w->affine        = is_q4k && g_affine;
+        w->group16       = is_q3k;
+        w->compact       = is_q3k;
+        w->hmx_slab_idx  = -2;
+        w->q4i8_slab_idx = -1;
+        for (uint32_t probe = 0; probe < WGT_HT_SIZE; probe++) {
+            uint32_t p = (slot + probe) & WGT_HT_MASK;
+            if (g_wgt_ht[p] == 0) { g_wgt_ht[p] = idx + 1; break; }
+        }
+        touched[sidx] = 1;
+        tasks[count++] = (struct precache_task){ w, sidx, soff };
+    }
+
+    if (count > 0) {
+        int nth = count < 8 ? count : 8;
+        pthread_t th[8];
+        struct precache_warg wa[8];
+        for (int t = 1; t < nth; t++) {
+            wa[t] = (struct precache_warg){ tasks, count, t, nth };
+            pthread_create(&th[t], NULL, precache_worker, &wa[t]);
+        }
+        wa[0] = (struct precache_warg){ tasks, count, 0, nth };
+        precache_worker(&wa[0]);
+        for (int t = 1; t < nth; t++) pthread_join(th[t], NULL);
+        for (int s = 0; s < g_num_slabs; s++) {
+            if (touched[s]) {
+                struct open_cdsp_sync_req sreq = { g_slabs[s].handle, OPEN_CDSP_SYNC_FOR_DEVICE };
+                ioctl(g_fd, OPEN_CDSP_IOC_SYNC_BUF, &sreq);
+            }
+        }
+    }
+    free(tasks);
 }
 
 static int use_q4i8_decode(ocdsp_wgt_t *w) {
@@ -3783,6 +3914,9 @@ int open_cdsp_mul_mat_id_run(const struct ggml_tensor *src0,
     const int n_exp = (int)src0->ne[2];
     const uint32_t m = (uint32_t)src0->ne[1];
     const uint32_t k = (uint32_t)src0->ne[0];
+#ifdef OPEN_CDSP_HMX_Q4_INT8
+    if (g_precache) precache_moe_tensor(src0);
+#endif
 
 #ifdef OPEN_CDSP_IOC_SUBMIT
     if (g_queue && n_tok >= 1 && (uint64_t)n_ids * (uint64_t)n_tok <= OPEN_CDSP_QUEUE_MAX)
@@ -3820,6 +3954,12 @@ int open_cdsp_can_moe_fused_up_gate(const struct ggml_tensor *dst) {
     const struct ggml_tensor *src0_2 = dst->src[1];
     const struct ggml_tensor *src1   = dst->src[2];
     const struct ggml_tensor *ids    = dst->src[3];
+#ifdef OPEN_CDSP_HMX_Q4_INT8
+    if (g_precache) {
+        precache_moe_tensor(src0_1);
+        if (src0_2) precache_moe_tensor(src0_2);
+    }
+#endif
     const struct ggml_tensor *up_b   = dst->src[4];
     const struct ggml_tensor *gate_b = dst->src[5];
     if (!src0_1 || !src1 || !ids) return 0;
@@ -3843,6 +3983,12 @@ int open_cdsp_moe_fused_up_gate_run(struct ggml_tensor *dst) {
     const struct ggml_tensor *src0_2 = dst->src[1];
     const struct ggml_tensor *src1   = dst->src[2];
     const struct ggml_tensor *ids    = dst->src[3];
+#ifdef OPEN_CDSP_HMX_Q4_INT8
+    if (g_precache) {
+        precache_moe_tensor(src0_1);
+        if (src0_2) precache_moe_tensor(src0_2);
+    }
+#endif
 
 #ifdef OPEN_CDSP_IOC_SUBMIT
     if (g_queue && ids->ne[1] >= 1 && (uint64_t)ids->ne[0] * (uint64_t)ids->ne[1] * 2ULL <= OPEN_CDSP_QUEUE_MAX)
