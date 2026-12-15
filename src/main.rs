@@ -308,9 +308,10 @@ unsafe fn exec_cmd(
                 }
             }
             CMD_DCACHE_INV => {
-                // Safe cache clean+invalidate (never calls dckill while WB stack is live).
+                // Safe global L1 D$ + L2$ clean+invalidate (never calls dckill while WB stack is live).
                 // If a1 > 0: invalidate L1 D$ over [a0, a0 + a1) in 32B steps.
-                // Always performs global L2$ clean+invalidate (l2gcleaninv).
+                // If a1 == 0: clean+invalidate all L1 D$ sets/ways before l2gcleaninv so no dirty
+                // lines remain in L1/L2 prior to an SMMU context-bank unmap.
                 if a1 > 0 {
                     let mut p = a0 & !31u32;
                     let end = a0.wrapping_add(a1);
@@ -321,6 +322,21 @@ unsafe fn exec_cmd(
                             options(nostack, preserves_flags),
                         );
                         p = p.wrapping_add(32);
+                    }
+                } else {
+                    let mut set = 0u32;
+                    while set < 128 {
+                        let mut way = 0u32;
+                        while way < 8 {
+                            let idx = (set << 5) | way;
+                            asm!(
+                                "dccleaninvidx({i})",
+                                i = in(reg) idx,
+                                options(nostack, preserves_flags),
+                            );
+                            way += 1;
+                        }
+                        set += 1;
                     }
                 }
                 asm!(

@@ -858,6 +858,12 @@ static int open_cdsp_release(struct inode *inode, struct file *filp)
 		raw_owner = NULL;
 	list_del(&ctx->node);
 	clients--;
+	/* Flush any dirty CDSP L1/L2 cache lines BEFORE unmapping SMMU buffers. */
+	if (!idr_is_empty(&ctx->bufs) && !raw_owner && readl(mailbox) == 0x43445350) {
+		u32 res = 0;
+
+		cdsp_cmd(19, 0, 0, 0, &res);
+	}
 	update_votes();
 	if (ctx->arena_cpu) {
 		dma_free_wc(ctx->arena_dev, ctx->arena_size, ctx->arena_cpu, ctx->arena_dma);
@@ -1333,6 +1339,12 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 		buf = idr_remove(&ctx->bufs, handle);
 		if (buf && !buf->is_phys) {
 			mutex_lock(&session_lock);
+			if (!raw_owner && readl(mailbox) == 0x43445350) {
+				u32 res = 0;
+
+				cdsp_drain_inflight();
+				cdsp_cmd(19, 0, 0, 0, &res);
+			}
 			banks.cb_mapped[buf->cb_idx] -= buf->size;
 			mutex_unlock(&session_lock);
 		}
