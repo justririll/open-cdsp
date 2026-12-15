@@ -27,10 +27,9 @@ unsafe fn submit_q4i8_pipelined(count: u32) -> Option<(u32, u32)> {
                 return None;
             }
             let mode = read_volatile(p.add(3));
-            let is_n2 = (mode & 0x200) != 0;
             let is_prefill = (mode & 0x800) != 0;
             let n_slots = mode & 0xFF;
-            if is_n2 || is_prefill || n_slots == 0 || n_slots > 4 {
+            if is_prefill || n_slots == 0 || n_slots > 4 {
                 return None;
             }
             let group16 = (mode & 0x100) != 0;
@@ -121,10 +120,14 @@ unsafe fn submit_q4i8_pipelined(count: u32) -> Option<(u32, u32)> {
         let p0 = (TELEM_ADDR + 0x800) as *const u32;
         let mut cur_x_va = read_volatile(p0.add(5));
         let mut cur_k = read_volatile(p0.add(8));
-        let mut cur_x_buf = x_bufs[0];
+        let mut cur_is_n2 = (read_volatile(p0.add(3)) & 0x200) != 0;
         let (w0_va, w0_bytes) = map_job_w(0, 0);
         dma_issue(desc, w0_va, w0_bytes, banks[0]);
-        stage_x(cur_x_va, cur_k, cur_x_buf);
+        stage_x(cur_x_va, cur_k, x_bufs[0]);
+        if cur_is_n2 {
+            let x_stride = (((cur_k / 32) * 40) + 127) & !127;
+            stage_x(cur_x_va + x_stride, cur_k, x_bufs[1]);
+        }
         syncht();
         dma_wait();
 
@@ -135,6 +138,7 @@ unsafe fn submit_q4i8_pipelined(count: u32) -> Option<(u32, u32)> {
             let m = read_volatile(p.add(7));
             let k = read_volatile(p.add(8));
             let group16 = (mode & 0x100) != 0;
+            let is_n2 = (mode & 0x200) != 0;
             let is_q6 = (mode & 0x400) != 0;
             let ktiles = k / 32;
             let k_arg = if group16 || is_q6 { ktiles } else { k / 128 };
@@ -145,54 +149,57 @@ unsafe fn submit_q4i8_pipelined(count: u32) -> Option<(u32, u32)> {
             let start = read_pcycle();
 
             // Overlap: launch next job's weight DMA into the other VTCM bank BEFORE waking HVX!
-            let mut next_x_buf = cur_x_buf;
-            let mut next_x_va = cur_x_va;
-            let mut next_k = cur_k;
             if i + 1 < count {
-                let pn = (TELEM_ADDR + 0x800 + (i + 1) as usize * 48) as *const u32;
                 let (wn_va, wn_bytes) = map_job_w(i + 1, next_bank);
                 dma_issue(desc, wn_va, wn_bytes, banks[next_bank]);
-                let nx_va = read_volatile(pn.add(5));
-                let nk = read_volatile(pn.add(8));
-                if nx_va != cur_x_va || nk != cur_k {
-                    next_x_buf = if cur_x_buf == x_bufs[0] { x_bufs[1] } else { x_bufs[0] };
-                    stage_x(nx_va, nk, next_x_buf);
-                    next_x_va = nx_va;
-                    next_k = nk;
-                }
             }
 
             // Compute job i on all 4 HVX threads from banks[cur_bank] while DMA streams job i+1!
+            let y1_va = y_va + m * 4;
             wd.pa = banks[cur_bank];
-            wd.pb = cur_x_buf;
+            wd.pb = x_bufs[0];
             wd.out_va = y_va;
             wd.n_vecs = k_arg;
             wd.partials[0] = tiles as i32;
-            wd.partials[1] = 0;
-            wd.op = if is_q6 { 26 } else if group16 { 24 } else { 23 };
+            wd.partials[1] = y1_va as i32;
+            wd.op = if is_q6 { 26 } else if is_n2 && group16 { 30 } else if is_n2 { 25 } else if group16 { 24 } else { 23 };
             wd.done.store(0, Ordering::Release);
             wd.epoch.fetch_add(1, Ordering::Release);
             if is_q6 {
-                hvx_q6_u8_slice(banks[cur_bank], cur_x_buf, y_va, 0, tiles, ktiles);
+                hvx_q6_u8_slice(banks[cur_bank], x_bufs[0], y_va, 0, tiles, ktiles);
+            } else if is_n2 && group16 {
+                hvx_q4_int8_g16_n2_slice(banks[cur_bank], x_bufs[0], y_va, y1_va, 0, tiles, ktiles);
+            } else if is_n2 {
+                hvx_q4_int8_n2_slice(banks[cur_bank], x_bufs[0], y_va, y1_va, 0, tiles, k_arg);
             } else if group16 {
-                hvx_q4_int8_g16_slice(banks[cur_bank], cur_x_buf, y_va, 0, tiles, ktiles);
+                hvx_q4_int8_g16_slice(banks[cur_bank], x_bufs[0], y_va, 0, tiles, ktiles);
             } else {
-                hvx_q4_int8_slice(banks[cur_bank], cur_x_buf, y_va, 0, tiles, k_arg);
+                hvx_q4_int8_slice(banks[cur_bank], x_bufs[0], y_va, 0, tiles, k_arg);
             }
             while wd.done.load(Ordering::Acquire) < 3 {
                 asm!("pause(#4)", options(nomem, nostack));
             }
             if i + 1 < count {
+                let pn = (TELEM_ADDR + 0x800 + (i + 1) as usize * 48) as *const u32;
+                let nx_va = read_volatile(pn.add(5));
+                let nk = read_volatile(pn.add(8));
+                let n_is_n2 = (read_volatile(pn.add(3)) & 0x200) != 0;
+                if nx_va != cur_x_va || nk != cur_k || n_is_n2 != cur_is_n2 {
+                    stage_x(nx_va, nk, x_bufs[0]);
+                    if n_is_n2 {
+                        let x_stride = (((nk / 32) * 40) + 127) & !127;
+                        stage_x(nx_va + x_stride, nk, x_bufs[1]);
+                    }
+                    cur_x_va = nx_va;
+                    cur_k = nk;
+                    cur_is_n2 = n_is_n2;
+                }
                 dma_wait();
             }
 
             write_volatile(p.add(9), read_pcycle().wrapping_sub(start) as u32);
             write_volatile(p.add(10), m);
             write_volatile(p.add(11), k);
-
-            cur_x_buf = next_x_buf;
-            cur_x_va = next_x_va;
-            cur_k = next_k;
         }
         syncht();
         Some((count, 0))
@@ -962,6 +969,162 @@ macro_rules! q4i8_n2_stripe {
     };
 }
 
+// Dual-token (N=2) group16 HVX Q3_K->INT8 kernel (640B/tile, 1 weight load serves 2 tokens!).
+// Token 0: r6..r13, v14=bias_lo, v15=bias_hi. Token 1: v16..v19, v26..v29, v12=bias_lo, v13=bias_hi.
+macro_rules! q4i8_g16_n2_stripe {
+    ($src:literal, $acc0:literal, $acc1:literal) => {
+        concat!(
+            "v0 = vmem(", $src, "+#0)\n",
+            "{{ v1 = vmem(", $src, "+#1); v31.uw = vlsr(v0.uw, {sh16}) }}\n",
+            "{{ v2 = vmem(", $src, "+#2); v4 = vand(v1, v24); v5 = vand(v1, v25) }}\n",
+            "{{ v3 = vmem(", $src, "+#3); v8.w = vrmpy(v4.ub, r6.b); v9.w = vrmpy(v5.ub, r7.b) }}\n",
+            "{{ v1 = vmem(", $src, "+#4); v10.w = vrmpy(v4.ub, v16.b); v11.w = vrmpy(v5.ub, v17.b) }}\n",
+            "{{ v6 = vand(v2, v24); v7 = vand(v2, v25); ", $src, " = add(", $src, ", #640) }}\n",
+            "{{ v8.w += vrmpy(v6.ub, r8.b); v9.w += vrmpy(v7.ub, r9.b) }}\n",
+            "{{ v10.w += vrmpy(v6.ub, v18.b); v11.w += vrmpy(v7.ub, v19.b) }}\n",
+            "{{ v9.w = vasr(v9.w, {sh4}); v4 = vand(v3, v24); v5 = vand(v3, v25) }}\n",
+            "{{ v11.w = vasr(v11.w, {sh4}); v8.w = vadd(v8.w, v9.w) }}\n",
+            "{{ v10.w = vadd(v10.w, v11.w); v8.w = vadd(v8.w, v14.w) }}\n",
+            "{{ v10.w = vadd(v10.w, v12.w); ", $acc0, ".w += vmpyie(v8.w, v0.uh) }}\n",
+            "{{ ", $acc1, ".w += vmpyie(v10.w, v0.uh); v6 = vand(v1, v24); v7 = vand(v1, v25) }}\n",
+            "{{ v8.w = vrmpy(v4.ub, r10.b); v9.w = vrmpy(v5.ub, r11.b) }}\n",
+            "{{ v10.w = vrmpy(v4.ub, v26.b); v11.w = vrmpy(v5.ub, v27.b) }}\n",
+            "{{ v8.w += vrmpy(v6.ub, r12.b); v9.w += vrmpy(v7.ub, r13.b) }}\n",
+            "{{ v10.w += vrmpy(v6.ub, v28.b); v11.w += vrmpy(v7.ub, v29.b) }}\n",
+            "{{ v9.w = vasr(v9.w, {sh4}) }}\n",
+            "{{ v11.w = vasr(v11.w, {sh4}); v8.w = vadd(v8.w, v9.w) }}\n",
+            "{{ v10.w = vadd(v10.w, v11.w); v8.w = vadd(v8.w, v15.w) }}\n",
+            "{{ v10.w = vadd(v10.w, v13.w); ", $acc0, ".w += vmpyie(v8.w, v31.uh) }}\n",
+            "{{ ", $acc1, ".w += vmpyie(v10.w, v31.uh) }}\n"
+        )
+    };
+}
+
+#[inline(never)]
+#[unsafe(link_section = ".kernels")]
+pub(super) unsafe fn hvx_q4_int8_g16_n2_slice(
+    w_base: u32,
+    x_s8: u32,
+    y0_base: u32,
+    y1_base: u32,
+    htid: u32,
+    n_row_tiles: u32,
+    ktiles: u32,
+) {
+    let stride_q4 = ktiles * 640;
+    let x1_base = x_s8 + 0x8000;
+    let mut tile = htid;
+    while tile + 4 < n_row_tiles {
+        let s0 = w_base.wrapping_add(tile * stride_q4);
+        let s1 = w_base.wrapping_add((tile + 4) * stride_q4);
+        let y0 = y0_base.wrapping_add(tile * 128);
+        let y1 = y1_base.wrapping_add(tile * 128);
+        unsafe {
+            asm!(
+                "v24 = vsplat({f0f})",
+                "v25 = vsplat({ff0})",
+                "v20 = vxor(v20, v20)",
+                "v21 = vxor(v21, v21)",
+                "v22 = vxor(v22, v22)",
+                "v23 = vxor(v23, v23)",
+                "loop0(2f, {kt})",
+                "2:",
+                "{{ r7:6 = memd({px1}+#0); r9:8 = memd({px1}+#8) }}",
+                "{{ r11:10 = memd({px1}+#16); r13:12 = memd({px1}+#24) }}",
+                "{{ r15:14 = memd({px1}+#32); {px1} = add({px1}, #40) }}",
+                "v16 = vsplat(r6)",
+                "v17 = vsplat(r7)",
+                "v18 = vsplat(r8)",
+                "v19 = vsplat(r9)",
+                "v26 = vsplat(r10)",
+                "v27 = vsplat(r11)",
+                "v28 = vsplat(r12)",
+                "v29 = vsplat(r13)",
+                "v12 = vsplat(r14)",
+                "{{ v13 = vsplat(r15); r7:6 = memd({px0}+#0); r9:8 = memd({px0}+#8) }}",
+                "{{ r11:10 = memd({px0}+#16); r13:12 = memd({px0}+#24) }}",
+                "{{ r15:14 = memd({px0}+#32); {px0} = add({px0}, #40) }}",
+                "v14 = vsplat(r14)",
+                "v15 = vsplat(r15)",
+                q4i8_g16_n2_stripe!("{s0}", "v20", "v21"),
+                q4i8_g16_n2_stripe!("{s1}", "v22", "v23"),
+                "{{ nop }}:endloop0",
+                "{{ vmem({y0}+#0) = v20; {y0} = add({y0}, #512) }}",
+                "vmem({y0}+#0) = v22",
+                "{{ vmem({y1}+#0) = v21; {y1} = add({y1}, #512) }}",
+                "vmem({y1}+#0) = v23",
+                kt = in(reg) ktiles,
+                s0 = inout(reg) s0 => _,
+                s1 = inout(reg) s1 => _,
+                px0 = inout(reg) x_s8 => _,
+                px1 = inout(reg) x1_base => _,
+                y0 = inout(reg) y0 => _,
+                y1 = inout(reg) y1 => _,
+                f0f = in(reg) 0x0f0f_0f0fu32,
+                ff0 = in(reg) 0xf0f0_f0f0u32,
+                sh4 = in(reg) 4u32,
+                sh16 = in(reg) 16u32,
+                out("r6") _, out("r7") _, out("r8") _, out("r9") _,
+                out("r10") _, out("r11") _, out("r12") _, out("r13") _,
+                out("r14") _, out("r15") _,
+                options(nostack),
+            );
+        }
+        tile += 8;
+    }
+    while tile < n_row_tiles {
+        let src = w_base.wrapping_add(tile * stride_q4);
+        let y0 = y0_base.wrapping_add(tile * 128);
+        let y1 = y1_base.wrapping_add(tile * 128);
+        unsafe {
+            asm!(
+                "v24 = vsplat({f0f})",
+                "v25 = vsplat({ff0})",
+                "v20 = vxor(v20, v20)",
+                "v21 = vxor(v21, v21)",
+                "loop0(2f, {kt})",
+                "2:",
+                "{{ r7:6 = memd({px1}+#0); r9:8 = memd({px1}+#8) }}",
+                "{{ r11:10 = memd({px1}+#16); r13:12 = memd({px1}+#24) }}",
+                "{{ r15:14 = memd({px1}+#32); {px1} = add({px1}, #40) }}",
+                "v16 = vsplat(r6)",
+                "v17 = vsplat(r7)",
+                "v18 = vsplat(r8)",
+                "v19 = vsplat(r9)",
+                "v26 = vsplat(r10)",
+                "v27 = vsplat(r11)",
+                "v28 = vsplat(r12)",
+                "v29 = vsplat(r13)",
+                "v12 = vsplat(r14)",
+                "{{ v13 = vsplat(r15); r7:6 = memd({px0}+#0); r9:8 = memd({px0}+#8) }}",
+                "{{ r11:10 = memd({px0}+#16); r13:12 = memd({px0}+#24) }}",
+                "{{ r15:14 = memd({px0}+#32); {px0} = add({px0}, #40) }}",
+                "v14 = vsplat(r14)",
+                "v15 = vsplat(r15)",
+                q4i8_g16_n2_stripe!("{src}", "v20", "v21"),
+                "{{ nop }}:endloop0",
+                "vmem({y0}+#0) = v20",
+                "vmem({y1}+#0) = v21",
+                kt = in(reg) ktiles,
+                src = inout(reg) src => _,
+                px0 = inout(reg) x_s8 => _,
+                px1 = inout(reg) x1_base => _,
+                y0 = in(reg) y0,
+                y1 = in(reg) y1,
+                f0f = in(reg) 0x0f0f_0f0fu32,
+                ff0 = in(reg) 0xf0f0_f0f0u32,
+                sh4 = in(reg) 4u32,
+                sh16 = in(reg) 16u32,
+                out("r6") _, out("r7") _, out("r8") _, out("r9") _,
+                out("r10") _, out("r11") _, out("r12") _, out("r13") _,
+                out("r14") _, out("r15") _,
+                options(nostack),
+            );
+        }
+        tile += 4;
+    }
+}
+
 #[inline(never)]
 #[unsafe(link_section = ".kernels")]
 pub(super) unsafe fn hvx_q4_int8_n2_slice(
@@ -1586,11 +1749,13 @@ pub(super) unsafe fn hmx_q4_int8(pa_lo: u32, pa_hi: u32, mode: u32) -> (u32, u32
             wd.n_vecs = k_arg;
             wd.partials[0] = n_batch_rows as i32;
             wd.partials[1] = y1_batch as i32;
-            wd.op = if is_q6 { 26 } else if is_n2 { 25 } else if group16 { 24 } else { 23 };
+            wd.op = if is_q6 { 26 } else if is_n2 && group16 { 30 } else if is_n2 { 25 } else if group16 { 24 } else { 23 };
             wd.done.store(0, Ordering::Release);
             wd.epoch.fetch_add(1, Ordering::Release);
             if is_q6 {
                 hvx_q6_u8_slice(bank, x_s8, y_batch, 0, n_batch_rows, ktiles);
+            } else if is_n2 && group16 {
+                hvx_q4_int8_g16_n2_slice(bank, x_s8, y_batch, y1_batch, 0, n_batch_rows, ktiles);
             } else if is_n2 {
                 hvx_q4_int8_n2_slice(bank, x_s8, y_batch, y1_batch, 0, n_batch_rows, k_arg);
             } else if group16 {

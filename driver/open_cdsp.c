@@ -530,7 +530,7 @@ static int cdsp_prepare(struct open_cdsp_ctx *ctx, struct open_cdsp_matmul *r,
 
 		if (fw < 16 || (r->flags & ~(OPEN_CDSP_MATMUL_GROUP16 | OPEN_CDSP_MATMUL_Q6_U8)) ||
 		    (group16 && q6_u8) ||
-		    (n != 1 && ((n > 64) || group16 || q6_u8)) ||
+		    (n != 1 && ((n > 64) || q6_u8 || (group16 && n != 2))) ||
 		    (m & 31) || ((group16 || q6_u8) ? (k & 31) : (k & 127)))
 			return -EINVAL;
 		op = 33;

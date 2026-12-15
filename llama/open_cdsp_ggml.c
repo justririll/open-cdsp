@@ -2389,7 +2389,7 @@ static int run_q4i8_n2(ocdsp_wgt_t *w, const float *x0, const float *x1,
                        float *y0, float *y1) {
     float xmin0, xs0, xmin1, xs1;
     float xsum0[512], xsum1[512];
-    uint32_t q4k = w->k_pad;
+    uint32_t q4k = w->q4i8_group16 ? w->k_orig : w->k_pad;
     uint32_t x_stride = (((q4k >> 5) * 40U) + 127U) & ~127U;
     pack_act_u8(g_arena + CDSP_X_OFF, x0, w->k_orig, q4k, &xmin0, &xs0);
     pack_act_u8(g_arena + CDSP_X_OFF + x_stride, x1, w->k_orig, q4k, &xmin1, &xs1);
@@ -2402,7 +2402,7 @@ static int run_q4i8_n2(ocdsp_wgt_t *w, const float *x0, const float *x1,
         .m = w->m, .k = q4k, .n = 2,
         .weight_handle = g_slabs[w->q4i8_slab_idx].handle,
         .weight_offset = w->q4i8_slab_off,
-        .flags = 0,
+        .flags = w->q4i8_group16 ? OPEN_CDSP_MATMUL_GROUP16 : 0,
         .x_offset = CDSP_X_OFF, .y_offset = CDSP_Y_OFF,
     };
     if (ioctl(g_fd, OPEN_CDSP_IOC_MATMUL, &req)) return -1;
@@ -2879,7 +2879,7 @@ static int run_wgt_ptrs(ocdsp_wgt_t *w, const float *const *x_ptrs, float *const
     }
     if (n_tokens == 2 && !q8k) {
 #ifdef OPEN_CDSP_HMX_Q4_INT8
-        if (use_q4i8_decode(w) && !w->q4i8_group16 && !w->q4i8_q6) {
+        if (use_q4i8_decode(w) && !w->q4i8_q6) {
             struct timespec begin, end;
             clock_gettime(CLOCK_MONOTONIC, &begin);
             if (run_q4i8_n2(w, x_ptrs[0], x_ptrs[1], y_ptrs[0], y_ptrs[1]) != 0) return -1;
@@ -3583,6 +3583,34 @@ static int grouped_decode(const struct ggml_tensor *up, const struct ggml_tensor
     if (q4i8) hmx = 0;
 #endif
     uint32_t x_pack_cnt = 0;
+    uint32_t y_cur = CDSP_Y_OFF;
+    uint32_t route_y_off[OPEN_CDSP_QUEUE_MAX][2];
+    int partner_of[OPEN_CDSP_QUEUE_MAX];
+    for (uint32_t i = 0; i < total_routes; i++) partner_of[i] = -1;
+#ifdef OPEN_CDSP_HMX_Q4_INT8
+    /* MTP-1 (n_tok == 2) expert deduplication: pair identical experts across tok 0 & tok 1
+     * into ONE N=2 HVX job (1 DMA pass for both tokens, works for Q4_0/Q4_K AND Q3_K GROUP16!). */
+    if (q4i8 && n_tok == 2) {
+        for (uint32_t i0 = 0; i0 < routes; i0++) {
+            if (!route_hit[i0]) continue;
+            ocdsp_wgt_t *w0 = weights[i0 * pairs];
+            if (w0->q4i8_q6 || (fused && weights[i0 * pairs + 1]->q4i8_q6)) continue;
+            for (uint32_t i1 = 0; i1 < routes; i1++) {
+                uint32_t idx1 = routes + i1;
+                if (!route_hit[idx1] || partner_of[idx1] >= 0) continue;
+                if (weights[idx1 * pairs] == w0 &&
+                    (!fused || weights[idx1 * pairs + 1] == weights[i0 * pairs + 1])) {
+                    partner_of[i0] = (int)idx1;
+                    partner_of[idx1] = (int)i0;
+                    break;
+                }
+            }
+        }
+    }
+#endif
+    uint32_t shared_pair_x_off = 0;
+    int shared_pair_packed = 0;
+    uint32_t shared_xi0 = 0, shared_xi1 = 0;
     for (uint32_t t = 0; t < n_tok; ++t) {
         uint32_t tok_x_off = 0, tok_x_idx = 0;
         int tok_packed = 0;
@@ -3593,6 +3621,74 @@ static int grouped_decode(const struct ggml_tensor *up, const struct ggml_tensor
                 job_base[idx] = -1;
                 continue;
             }
+#ifdef OPEN_CDSP_HMX_Q4_INT8
+            /* Paired tok 1 route: already emitted as N=2 with its tok 0 partner! */
+            if (q4i8 && n_tok == 2 && t == 1 && partner_of[idx] >= 0) {
+                continue;
+            }
+            /* Paired tok 0 route: emit ONE N=2 job serving both tok 0 (idx) and tok 1 (idx1)! */
+            if (q4i8 && n_tok == 2 && t == 0 && partner_of[idx] >= 0) {
+                uint32_t idx1 = (uint32_t)partner_of[idx];
+                uint32_t i1 = idx1 - routes;
+                ocdsp_wgt_t *w = weights[idx * pairs];
+                uint32_t q4k = (w->q4i8_group16 || w->q4i8_q6) ? w->k_orig : w->k_pad;
+                uint32_t x_stride = (((q4k >> 5) * 40U) + 127U) & ~127U;
+                uint32_t x_pair_off;
+                if (shared_per_tok && shared_pair_packed) {
+                    x_pair_off = shared_pair_x_off;
+                    x_slot[idx] = shared_xi0;
+                    x_slot[idx1] = shared_xi1;
+                } else {
+                    x_pair_off = x_end;
+                    x_end += 2 * 4 * q4k;
+                    if (x_end > CDSP_Y_OFF) return -1;
+                    const float *xp0 = ids
+                        ? (const float *)((const char *)x->data + (i % x->ne[1]) * x->nb[1])
+                        : (const float *)((const char *)x->data);
+                    const float *xp1 = ids
+                        ? (const float *)((const char *)x->data + (i1 % x->ne[1]) * x->nb[1] + x->nb[2])
+                        : (const float *)((const char *)x->data + x->nb[1]);
+                    uint32_t xi0 = x_pack_cnt++;
+                    uint32_t xi1 = x_pack_cnt++;
+                    x_slot[idx] = xi0;
+                    x_slot[idx1] = xi1;
+                    pack_act_u8(g_arena + x_pair_off, xp0, w->k_orig, q4k, &q4_xmin[xi0], &q4_xscale[xi0]);
+                    pack_act_u8(g_arena + x_pair_off + x_stride, xp1, w->k_orig, q4k, &q4_xmin[xi1], &q4_xscale[xi1]);
+                    if (w->q4i8_bias) {
+                        compute_x_block_sums(q4_xsum[xi0], xp0, w->k_orig, q4k);
+                        compute_x_block_sums(q4_xsum[xi1], xp1, w->k_orig, q4k);
+                    }
+                    if (shared_per_tok) {
+                        shared_pair_x_off = x_pair_off;
+                        shared_xi0 = xi0;
+                        shared_xi1 = xi1;
+                        shared_pair_packed = 1;
+                    }
+                }
+                job_base[idx] = (int)queue.count;
+                job_base[idx1] = (int)queue.count;
+                for (uint32_t j = 0; j < pairs; ++j) {
+                    ocdsp_wgt_t *wj = weights[idx * pairs + j];
+                    uint32_t q4kj = (wj->q4i8_group16 || wj->q4i8_q6) ? wj->k_orig : wj->k_pad;
+                    uint32_t y_off = y_cur;
+                    y_cur += 2 * y_stride;
+                    route_y_off[idx][j] = y_off;
+                    route_y_off[idx1][j] = y_off + m * 4U;
+                    queue.jobs[queue.count] = (struct open_cdsp_matmul) {
+                        .format = OPEN_CDSP_HMX_Q4_INT8,
+                        .m = m, .k = q4kj, .n = 2,
+                        .weight_handle = g_slabs[wj->q4i8_slab_idx].handle,
+                        .weight_offset = wj->q4i8_slab_off,
+                        .flags = wj->q4i8_group16 ? OPEN_CDSP_MATMUL_GROUP16 : 0,
+                        .x_offset = x_pair_off,
+                        .y_offset = y_off,
+                    };
+                    queue.count++;
+                    bytes += wj->q4i8_total_bytes;
+                }
+                continue;
+            }
+#endif
             uint32_t x_off = (shared_per_tok && tok_packed) ? tok_x_off : x_end;
             uint32_t xi = (shared_per_tok && tok_packed) ? tok_x_idx : x_pack_cnt;
             x_slot[idx] = xi;
@@ -3627,6 +3723,9 @@ static int grouped_decode(const struct ggml_tensor *up, const struct ggml_tensor
             job_base[idx] = (int)queue.count;
             for (uint32_t j = 0; j < pairs; ++j) {
                 ocdsp_wgt_t *w = weights[idx*pairs + j];
+                uint32_t y_off = y_cur;
+                y_cur += y_stride;
+                route_y_off[idx][j] = y_off;
 #ifdef OPEN_CDSP_HMX_Q4_INT8
                 if (q4i8) {
                     uint32_t q4k = (w->q4i8_group16 || w->q4i8_q6) ? w->k_orig : w->k_pad;
@@ -3638,7 +3737,7 @@ static int grouped_decode(const struct ggml_tensor *up, const struct ggml_tensor
                         .flags = w->q4i8_q6 ? OPEN_CDSP_MATMUL_Q6_U8
                                : (w->q4i8_group16 ? OPEN_CDSP_MATMUL_GROUP16 : 0),
                         .x_offset = x_off,
-                        .y_offset = CDSP_Y_OFF + queue.count * y_stride,
+                        .y_offset = y_off,
                     };
                     queue.count++;
                     bytes += w->q4i8_total_bytes;
@@ -3652,7 +3751,7 @@ static int grouped_decode(const struct ggml_tensor *up, const struct ggml_tensor
                     .weight_offset = hmx ? w->hmx_slab_off : w->slab_off,
                     .flags = w->affine ? OPEN_CDSP_MATMUL_AFFINE : 0,
                     .x_offset = x_off,
-                    .y_offset = CDSP_Y_OFF + queue.count * y_stride,
+                    .y_offset = y_off,
                 };
 #ifdef OPEN_CDSP_MATMUL_GROUP16
                 if (!hmx && w->compact) {
@@ -3859,9 +3958,8 @@ static int grouped_decode(const struct ggml_tensor *up, const struct ggml_tensor
         for (uint32_t idx = 0; idx < total_routes; idx++) {
             g_mt_unpack.route_hit[idx] = (uint8_t)route_hit[idx];
             if (!route_hit[idx]) continue;
-            uint32_t jb = (uint32_t)job_base[idx];
-            g_mt_unpack.y_off_u[idx] = queue.jobs[jb].y_offset;
-            g_mt_unpack.y_off_g[idx] = fused ? queue.jobs[jb + 1].y_offset : 0;
+            g_mt_unpack.y_off_u[idx] = route_y_off[idx][0];
+            g_mt_unpack.y_off_g[idx] = fused ? route_y_off[idx][1] : 0;
             g_mt_unpack.x_slot[idx] = x_slot[idx];
             g_mt_unpack.wu[idx] = weights[idx * pairs];
             g_mt_unpack.wg[idx] = fused ? weights[idx * pairs + 1] : NULL;
@@ -3878,8 +3976,7 @@ static int grouped_decode(const struct ggml_tensor *up, const struct ggml_tensor
         for (uint32_t i = 0; i < routes; i++) {
             uint32_t idx = t * routes + i;
             if (!route_hit[idx]) continue;
-            uint32_t jb = (uint32_t)job_base[idx];
-            const float *a = (const float *)(g_arena + queue.jobs[jb].y_offset);
+            const float *a = (const float *)(g_arena + route_y_off[idx][0]);
             float *y = ids
                 ? (float *)((char *)dst->data + i * dst->nb[1] + t * dst->nb[2])
                 : (float *)((char *)dst->data + t * dst->nb[1]);
@@ -3890,7 +3987,7 @@ static int grouped_decode(const struct ggml_tensor *up, const struct ggml_tensor
                 if (fused) {
                     ocdsp_wgt_t *wg = weights[idx*pairs + 1];
                     const int32_t *ai = (const int32_t *)a;
-                    const int32_t *gi = (const int32_t *)(g_arena + queue.jobs[jb + 1].y_offset);
+                    const int32_t *gi = (const int32_t *)(g_arena + route_y_off[idx][1]);
                     float limit = swiglu_limit(dst);
                     float tmp_u[m], tmp_g[m];
                     unpack_q4i8_y(tmp_u, ai, wu, m, q4_xmin[xi], q4_xscale[xi]);
@@ -3907,7 +4004,7 @@ static int grouped_decode(const struct ggml_tensor *up, const struct ggml_tensor
             }
 #endif
             if (fused) {
-                const float *g = (const float *)(g_arena + queue.jobs[jb + 1].y_offset);
+                const float *g = (const float *)(g_arena + route_y_off[idx][1]);
                 float limit = swiglu_limit(dst);
                 for (uint32_t r = 0; r < m; ++r) {
                     float up_value = hmx ? ((const __fp16 *)a)[2*r] : a[r];

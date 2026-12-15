@@ -958,6 +958,10 @@ extern "C" fn worker_main(htid: u32) -> ! {
                     compute::gather_hmx_q4_int8_slice(
                         w.pa, w.pb, w.out_va, htid, w.n_vecs, w.partials[0] as u32,
                     );
+                } else if w.op == 30 {
+                    compute::hvx_q4_int8_g16_n2_slice(
+                        w.pa, w.pb, w.out_va, w.partials[1] as u32, htid, w.partials[0] as u32, w.n_vecs,
+                    );
                 } else if (9..=21).contains(&w.op) {
                     render::stage(htid, w.op, w.pa, w.pb, w.out_va);
                     syncht();
