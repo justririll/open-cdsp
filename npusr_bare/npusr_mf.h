@@ -50,6 +50,31 @@ static const uint8_t mf_cv3x3_keep_mask[128] __attribute__((aligned(128))) = {
    0,0,0,0,0,0,0,0,0, 255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
 };
 
+static const uint8_t mf_cv5_ax[25] __attribute__((aligned(16))) = {
+   32, 80, 128, 176, 224, 32, 80, 128, 176, 224, 32, 80, 128, 176, 224, 32,
+   80, 128, 176, 224, 32, 80, 128, 176, 224,
+};
+static const uint8_t mf_cv5_ay[25] __attribute__((aligned(16))) = {
+   32, 32, 32, 32, 32, 80, 80, 80, 80, 80, 128, 128, 128, 128, 128, 176,
+   176, 176, 176, 176, 224, 224, 224, 224, 224,
+};
+static const uint8_t mf_cv13_ax[91] __attribute__((aligned(16))) = {
+   32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 32, 48, 64,
+   80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 32, 48, 64, 80, 96, 112,
+   128, 144, 160, 176, 192, 208, 224, 32, 48, 64, 80, 96, 112, 128, 144, 160,
+   176, 192, 208, 224, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208,
+   224, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 32, 48,
+   64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224,
+};
+static const uint8_t mf_cv13_ay[91] __attribute__((aligned(16))) = {
+   32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 64, 64, 64,
+   64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 96, 96, 96, 96, 96, 96,
+   96, 96, 96, 96, 96, 96, 96, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+   128, 128, 128, 128, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160,
+   160, 192, 192, 192, 192, 192, 192, 192, 192, 192, 192, 192, 192, 192, 224, 224,
+   224, 224, 224, 224, 224, 224, 224, 224, 224, 224, 224,
+};
+
 #define MF_NSTAGES 8
 #define MF_STAGE_STRIDE 16
 #define MF_MAX_ST_LAYERS 4
@@ -117,7 +142,7 @@ static struct {
    uint8_t w_head[128], w_tail[128];
 } MF;
 
-static int
+static __attribute__((noinline, section(".fsr"))) int
 mf_alloc_ddr(void)
 {
    if (MF.init)
@@ -151,10 +176,15 @@ copy32(void * __restrict dst, const void * __restrict src)
 }
 
 static inline int
-mf_round_half_away(int q, int d)
+mf_round_away8(int q)
 {
-   int h = d >> 1;
-   return (q >= 0 ? (q + h) : (q - h)) / d;
+   return q >= 0 ? (q + 4) >> 3 : -(((-q) + 4) >> 3);
+}
+
+static inline int
+mf_round_away16(int q)
+{
+   return q >= 0 ? (q + 8) >> 4 : -(((-q) + 8) >> 4);
 }
 
 static inline int
@@ -517,7 +547,7 @@ struct mf_s2d_arg {
    int W_in, H_in, cbs_in;
 };
 
-static void
+static __attribute__((noinline, section(".fsr"))) void
 mf_s2d_worker(int tid, void *varg)
 {
    const struct mf_s2d_arg *a = varg;
@@ -619,6 +649,70 @@ mf_sad4_vec(HVX_Vector va, HVX_Vector vb, HVX_Vector v255, HVX_Vector v_lane0)
    return Q6_V_vand_VV(Q6_Vub_vsub_VubVub_sat(v255, vsad), v_lane0);
 }
 
+/* Interleaved 3- and 5-way SAD batches hide the vector reduction latency. */
+static inline __attribute__((always_inline)) void
+mf_sad4_batch3(HVX_Vector a0, HVX_Vector b0,
+               HVX_Vector a1, HVX_Vector b1,
+               HVX_Vector a2, HVX_Vector b2,
+               HVX_Vector *r0, HVX_Vector *r1, HVX_Vector *r2,
+               HVX_Vector v255, HVX_Vector v_lane0)
+{
+   HVX_Vector w0 = Q6_Vw_vrmpy_VubRb(Q6_Vub_vabsdiff_VubVub(a0, b0), 0x01010101);
+   HVX_Vector w1 = Q6_Vw_vrmpy_VubRb(Q6_Vub_vabsdiff_VubVub(a1, b1), 0x01010101);
+   HVX_Vector w2 = Q6_Vw_vrmpy_VubRb(Q6_Vub_vabsdiff_VubVub(a2, b2), 0x01010101);
+   w0 = Q6_Vw_vadd_VwVw(w0, Q6_V_vror_VR(w0, 4));
+   w1 = Q6_Vw_vadd_VwVw(w1, Q6_V_vror_VR(w1, 4));
+   w2 = Q6_Vw_vadd_VwVw(w2, Q6_V_vror_VR(w2, 4));
+   w0 = Q6_Vw_vadd_VwVw(w0, Q6_V_vror_VR(w0, 8));
+   w1 = Q6_Vw_vadd_VwVw(w1, Q6_V_vror_VR(w1, 8));
+   w2 = Q6_Vw_vadd_VwVw(w2, Q6_V_vror_VR(w2, 8));
+   w0 = Q6_Vw_vadd_VwVw(w0, Q6_V_vror_VR(w0, 16));
+   w1 = Q6_Vw_vadd_VwVw(w1, Q6_V_vror_VR(w1, 16));
+   w2 = Q6_Vw_vadd_VwVw(w2, Q6_V_vror_VR(w2, 16));
+   w0 = Q6_V_vand_VV(Q6_Vub_vsub_VubVub_sat(v255, Q6_Vuw_vlsr_VuwR(w0, 5)), v_lane0);
+   w1 = Q6_V_vand_VV(Q6_Vub_vsub_VubVub_sat(v255, Q6_Vuw_vlsr_VuwR(w1, 5)), v_lane0);
+   w2 = Q6_V_vand_VV(Q6_Vub_vsub_VubVub_sat(v255, Q6_Vuw_vlsr_VuwR(w2, 5)), v_lane0);
+   *r0 = w0; *r1 = w1; *r2 = w2;
+}
+
+static inline __attribute__((always_inline)) void
+mf_sad4_batch5(HVX_Vector a0, HVX_Vector b0,
+               HVX_Vector a1, HVX_Vector b1,
+               HVX_Vector a2, HVX_Vector b2,
+               HVX_Vector a3, HVX_Vector b3,
+               HVX_Vector a4, HVX_Vector b4,
+               HVX_Vector *r0, HVX_Vector *r1, HVX_Vector *r2,
+               HVX_Vector *r3, HVX_Vector *r4,
+               HVX_Vector v255, HVX_Vector v_lane0)
+{
+   HVX_Vector w0 = Q6_Vw_vrmpy_VubRb(Q6_Vub_vabsdiff_VubVub(a0, b0), 0x01010101);
+   HVX_Vector w1 = Q6_Vw_vrmpy_VubRb(Q6_Vub_vabsdiff_VubVub(a1, b1), 0x01010101);
+   HVX_Vector w2 = Q6_Vw_vrmpy_VubRb(Q6_Vub_vabsdiff_VubVub(a2, b2), 0x01010101);
+   HVX_Vector w3 = Q6_Vw_vrmpy_VubRb(Q6_Vub_vabsdiff_VubVub(a3, b3), 0x01010101);
+   HVX_Vector w4 = Q6_Vw_vrmpy_VubRb(Q6_Vub_vabsdiff_VubVub(a4, b4), 0x01010101);
+   w0 = Q6_Vw_vadd_VwVw(w0, Q6_V_vror_VR(w0, 4));
+   w1 = Q6_Vw_vadd_VwVw(w1, Q6_V_vror_VR(w1, 4));
+   w2 = Q6_Vw_vadd_VwVw(w2, Q6_V_vror_VR(w2, 4));
+   w3 = Q6_Vw_vadd_VwVw(w3, Q6_V_vror_VR(w3, 4));
+   w4 = Q6_Vw_vadd_VwVw(w4, Q6_V_vror_VR(w4, 4));
+   w0 = Q6_Vw_vadd_VwVw(w0, Q6_V_vror_VR(w0, 8));
+   w1 = Q6_Vw_vadd_VwVw(w1, Q6_V_vror_VR(w1, 8));
+   w2 = Q6_Vw_vadd_VwVw(w2, Q6_V_vror_VR(w2, 8));
+   w3 = Q6_Vw_vadd_VwVw(w3, Q6_V_vror_VR(w3, 8));
+   w4 = Q6_Vw_vadd_VwVw(w4, Q6_V_vror_VR(w4, 8));
+   w0 = Q6_Vw_vadd_VwVw(w0, Q6_V_vror_VR(w0, 16));
+   w1 = Q6_Vw_vadd_VwVw(w1, Q6_V_vror_VR(w1, 16));
+   w2 = Q6_Vw_vadd_VwVw(w2, Q6_V_vror_VR(w2, 16));
+   w3 = Q6_Vw_vadd_VwVw(w3, Q6_V_vror_VR(w3, 16));
+   w4 = Q6_Vw_vadd_VwVw(w4, Q6_V_vror_VR(w4, 16));
+   w0 = Q6_V_vand_VV(Q6_Vub_vsub_VubVub_sat(v255, Q6_Vuw_vlsr_VuwR(w0, 5)), v_lane0);
+   w1 = Q6_V_vand_VV(Q6_Vub_vsub_VubVub_sat(v255, Q6_Vuw_vlsr_VuwR(w1, 5)), v_lane0);
+   w2 = Q6_V_vand_VV(Q6_Vub_vsub_VubVub_sat(v255, Q6_Vuw_vlsr_VuwR(w2, 5)), v_lane0);
+   w3 = Q6_V_vand_VV(Q6_Vub_vsub_VubVub_sat(v255, Q6_Vuw_vlsr_VuwR(w3, 5)), v_lane0);
+   w4 = Q6_V_vand_VV(Q6_Vub_vsub_VubVub_sat(v255, Q6_Vuw_vlsr_VuwR(w4, 5)), v_lane0);
+   *r0 = w0; *r1 = w1; *r2 = w2; *r3 = w3; *r4 = w4;
+}
+
 /* Zero-branch interior 4-pixel HVX SAD sim */
 static inline HVX_Vector
 mf_sad4_fast(const uint8_t *pa_ptr, const uint8_t *pb_ptr, HVX_Vector v255, HVX_Vector v_lane0)
@@ -657,6 +751,126 @@ struct mf_cv_sum_arg {
    int W, H, rx, ry, pad_to;
 };
 
+static __attribute__((noinline, section(".fsr"))) void
+mf_cv13_row(const uint8_t * __restrict pa, const uint8_t * __restrict pb,
+            uint8_t * __restrict dst_blk, int y, int W, int H,
+            const uint8_t *ax_lut, const uint8_t *ay_lut)
+{
+   const HVX_Vector v_lane0 = *(const HVX_Vector *)mf_lane0_mask;
+   const HVX_Vector v255    = Q6_V_vsplat_R(0xFFFFFFFF);
+   const HVX_Vector vzero   = Q6_V_vzero();
+   const size_t plane = (size_t)H * W * 32;
+   const int x_in_lo = 8;
+   const int x_in_hi = (W - 6) & ~3;
+   const uint8_t *ra_arr[7], *rb_arr[7];
+   for (int di = 0; di < 7; di++) {
+      int dy = di - 3;
+      ra_arr[di] = pa + (size_t)(y - dy) * W * 32;
+      rb_arr[di] = pb + (size_t)(y + dy) * W * 32;
+   }
+   uint8_t b_max[128] __attribute__((aligned(128)));
+   uint8_t b_bk[128]  __attribute__((aligned(128)));
+   uint8_t b_sum[128] __attribute__((aligned(128)));
+   for (int x = 0; x < W; x += 4) {
+      const int is_interior = (x >= x_in_lo && x + 4 <= x_in_hi);
+      HVX_Vector v_max = vzero, v_bk = vzero, v_sum = vzero;
+      int k = 0;
+      size_t off = (size_t)(y * W + x) * 32;
+#define MF_CVA_ACC(VC, VOUT) do { \
+            HVX_Vector _vv = (VC); \
+            int _c = k & 31; \
+            (VOUT) = Q6_V_vor_VV((VOUT), _c ? Q6_V_vror_VR(_vv, 128 - _c) : _vv); \
+            HVX_VectorPred _qgt = Q6_Q_vcmp_gt_VubVub(_vv, v_max); \
+            v_max = Q6_Vub_vmax_VubVub(v_max, _vv); \
+            v_bk = Q6_V_vmux_QVV(_qgt, Q6_V_vsplat_R(k * 0x01010101), v_bk); \
+            v_sum = Q6_Vh_vadd_VhVh(v_sum, _vv); \
+         } while (0)
+#define MF_CVA_SEG_INT(RA, RB, DLO, DHI, VOUT) do { \
+            const uint8_t *_rap = (RA) + (size_t)(x - (DLO)) * 32; \
+            const uint8_t *_rbp = (RB) + (size_t)(x + (DLO)) * 32; \
+            for (int _dx = (DLO); _dx <= (DHI); _dx++, k++, _rap -= 32, _rbp += 32) { \
+               HVX_Vector _vc = mf_sad4_fast(_rap, _rbp, v255, v_lane0); \
+               MF_CVA_ACC(_vc, VOUT); \
+            } \
+         } while (0)
+#define MF_CVA_SEG_BOR(RA, RB, DLO, DHI, VOUT) do { \
+            for (int _dx = (DLO); _dx <= (DHI); _dx++, k++) { \
+               HVX_Vector _vc = mf_sad4_border((RA), (RB), x, _dx, W, v255, v_lane0); \
+               MF_CVA_ACC(_vc, VOUT); \
+            } \
+         } while (0)
+#define MF_CVA_PLANE0(VOUT) do { \
+            if (is_interior) { \
+               MF_CVA_SEG_INT(ra_arr[0], rb_arr[0], -6, 6, VOUT); \
+               MF_CVA_SEG_INT(ra_arr[1], rb_arr[1], -6, 6, VOUT); \
+               MF_CVA_SEG_INT(ra_arr[2], rb_arr[2], -6, -1, VOUT); \
+            } else { \
+               MF_CVA_SEG_BOR(ra_arr[0], rb_arr[0], -6, 6, VOUT); \
+               MF_CVA_SEG_BOR(ra_arr[1], rb_arr[1], -6, 6, VOUT); \
+               MF_CVA_SEG_BOR(ra_arr[2], rb_arr[2], -6, -1, VOUT); \
+            } \
+         } while (0)
+#define MF_CVA_PLANE1(VOUT) do { \
+            if (is_interior) { \
+               MF_CVA_SEG_INT(ra_arr[2], rb_arr[2], 0, 6, VOUT); \
+               MF_CVA_SEG_INT(ra_arr[3], rb_arr[3], -6, 6, VOUT); \
+               MF_CVA_SEG_INT(ra_arr[4], rb_arr[4], -6, 5, VOUT); \
+            } else { \
+               MF_CVA_SEG_BOR(ra_arr[2], rb_arr[2], 0, 6, VOUT); \
+               MF_CVA_SEG_BOR(ra_arr[3], rb_arr[3], -6, 6, VOUT); \
+               MF_CVA_SEG_BOR(ra_arr[4], rb_arr[4], -6, 5, VOUT); \
+            } \
+         } while (0)
+#define MF_CVA_PLANE2(VOUT) do { \
+            if (is_interior) { \
+               MF_CVA_SEG_INT(ra_arr[4], rb_arr[4], 6, 6, VOUT); \
+               MF_CVA_SEG_INT(ra_arr[5], rb_arr[5], -6, 6, VOUT); \
+               MF_CVA_SEG_INT(ra_arr[6], rb_arr[6], -6, 6, VOUT); \
+            } else { \
+               MF_CVA_SEG_BOR(ra_arr[4], rb_arr[4], 6, 6, VOUT); \
+               MF_CVA_SEG_BOR(ra_arr[5], rb_arr[5], -6, 6, VOUT); \
+               MF_CVA_SEG_BOR(ra_arr[6], rb_arr[6], -6, 6, VOUT); \
+            } \
+         } while (0)
+      {
+         HVX_Vector v0 = vzero;
+         MF_CVA_PLANE0(v0);
+         *(HVX_Vector *)(dst_blk + off) = v0;
+      }
+      {
+         HVX_Vector v1 = vzero;
+         MF_CVA_PLANE1(v1);
+         *(HVX_Vector *)(dst_blk + plane + off) = v1;
+      }
+      {
+         HVX_Vector v2 = vzero;
+         MF_CVA_PLANE2(v2);
+         *(HVX_Vector *)(dst_blk + 2 * plane + off) = v2;
+      }
+#undef MF_CVA_PLANE2
+#undef MF_CVA_PLANE1
+#undef MF_CVA_PLANE0
+#undef MF_CVA_SEG_BOR
+#undef MF_CVA_SEG_INT
+#undef MF_CVA_ACC
+      *(HVX_Vector *)b_max = v_max;
+      *(HVX_Vector *)b_bk  = v_bk;
+      *(HVX_Vector *)b_sum = v_sum;
+      uint8_t *sbase = dst_blk + 2 * plane + off + 27;
+      for (int j = 0; j < 4; j++) {
+         uint8_t *sp = sbase + (size_t)j * 32;
+         int bk = b_bk[j * 32];
+         int ms = b_max[j * 32];
+         int sm = (int)(*(const uint16_t *)(b_sum + j * 32));
+         sp[0] = ax_lut[bk];
+         sp[1] = ay_lut[bk];
+         sp[2] = (uint8_t)ms;
+         int m = ms - sm / 91;
+         sp[3] = (uint8_t)(m < 0 ? 0 : m > 255 ? 255 : m);
+      }
+   }
+}
+
 static void
 mf_sad_cv_summary_worker(int tid, void *varg)
 {
@@ -669,7 +883,8 @@ mf_sad_cv_summary_worker(int tid, void *varg)
    const int K = wx * wy;
    const int ncb = (pad_to + 31) >> 5;
    const size_t plane = (size_t)H * W * 32;
-   const int sx = 96 / rx, sy = 96 / ry;
+   const uint8_t *ax_lut = (rx == 2) ? mf_cv5_ax : mf_cv13_ax;
+   const uint8_t *ay_lut = (rx == 2) ? mf_cv5_ay : mf_cv13_ay;
    const int y0 = H * tid / MF_NT;
    const int y1 = H * (tid + 1) / MF_NT;
    const int x_in_lo = (rx + 3) & ~3;
@@ -685,6 +900,7 @@ mf_sad_cv_summary_worker(int tid, void *varg)
    const uint8_t *ra_arr[7], *rb_arr[7];
 
    for (int y = y0; y < y1; y++) {
+      int all_rows = 1;
       for (int di = 0; di < wy; di++) {
          int dy = di - ry;
          int ya = y - dy, yb = y + dy;
@@ -694,8 +910,95 @@ mf_sad_cv_summary_worker(int tid, void *varg)
          } else {
             ra_arr[di] = NULL;
             rb_arr[di] = NULL;
+            all_rows = 0;
          }
       }
+
+      if (rx == 6 && pad_to == 96 && all_rows) {
+         mf_cv13_row(pa, pb, dst_blk, y, W, H, ax_lut, ay_lut);
+         continue;
+      }
+
+      if (rx == 2 && pad_to == 32 && all_rows) {
+         const uint8_t *ra0 = ra_arr[0], *rb0 = rb_arr[0];
+         const uint8_t *ra1 = ra_arr[1], *rb1 = rb_arr[1];
+         const uint8_t *ra2 = ra_arr[2], *rb2 = rb_arr[2];
+         const uint8_t *ra3 = ra_arr[3], *rb3 = rb_arr[3];
+         const uint8_t *ra4 = ra_arr[4], *rb4 = rb_arr[4];
+         for (int x = 0; x < W; x += 4) {
+            const int is_interior = (x >= x_in_lo && x + 4 <= x_in_hi);
+            HVX_Vector v_out0 = vzero;
+            HVX_Vector v_max = vzero;
+            HVX_Vector v_bk  = vzero;
+            HVX_Vector v_sum = vzero;
+#define MF_CV5_ACC(vc, kidx) do { \
+               v_out0 = Q6_V_vor_VV(v_out0, (kidx) ? Q6_V_vror_VR((vc), 128 - (kidx)) : (vc)); \
+               HVX_VectorPred qgt = Q6_Q_vcmp_gt_VubVub((vc), v_max); \
+               v_max = Q6_Vub_vmax_VubVub(v_max, (vc)); \
+               v_bk = Q6_V_vmux_QVV(qgt, Q6_V_vsplat_R((kidx) * 0x01010101), v_bk); \
+               v_sum = Q6_Vh_vadd_VhVh(v_sum, (vc)); \
+            } while (0)
+            if (is_interior) {
+               const size_t xoff = (size_t)x * 32;
+#define MF_CV5_ROW(RA, RB, K0) do { \
+                  const HVX_Vector _va_p = *(const HVX_Vector *)((RA) + xoff - 128); \
+                  const HVX_Vector _va_c = *(const HVX_Vector *)((RA) + xoff); \
+                  const HVX_Vector _va_n = *(const HVX_Vector *)((RA) + xoff + 128); \
+                  const HVX_Vector _vb_p = *(const HVX_Vector *)((RB) + xoff - 128); \
+                  const HVX_Vector _vb_c = *(const HVX_Vector *)((RB) + xoff); \
+                  const HVX_Vector _vb_n = *(const HVX_Vector *)((RB) + xoff + 128); \
+                  HVX_Vector _c0, _c1, _c2, _c3, _c4; \
+                  mf_sad4_batch5( \
+                     Q6_V_valign_VVR(_va_n, _va_c, 64), Q6_V_valign_VVR(_vb_c, _vb_p, 64), \
+                     Q6_V_valign_VVR(_va_n, _va_c, 32), Q6_V_valign_VVR(_vb_c, _vb_p, 96), \
+                     _va_c, _vb_c, \
+                     Q6_V_valign_VVR(_va_c, _va_p, 96), Q6_V_valign_VVR(_vb_n, _vb_c, 32), \
+                     Q6_V_valign_VVR(_va_c, _va_p, 64), Q6_V_valign_VVR(_vb_n, _vb_c, 64), \
+                     &_c0, &_c1, &_c2, &_c3, &_c4, v255, v_lane0); \
+                  MF_CV5_ACC(_c0, (K0) + 0); \
+                  MF_CV5_ACC(_c1, (K0) + 1); \
+                  MF_CV5_ACC(_c2, (K0) + 2); \
+                  MF_CV5_ACC(_c3, (K0) + 3); \
+                  MF_CV5_ACC(_c4, (K0) + 4); \
+               } while (0)
+               MF_CV5_ROW(ra0, rb0, 0);
+               MF_CV5_ROW(ra1, rb1, 5);
+               MF_CV5_ROW(ra2, rb2, 10);
+               MF_CV5_ROW(ra3, rb3, 15);
+               MF_CV5_ROW(ra4, rb4, 20);
+#undef MF_CV5_ROW
+            } else {
+               int k = 0;
+               for (int di = 0; di < 5; di++) {
+                  const uint8_t *ra = ra_arr[di], *rb = rb_arr[di];
+                  for (int dx = -2; dx <= 2; dx++, k++) {
+                     HVX_Vector vc = mf_sad4_border(ra, rb, x, dx, W, v255, v_lane0);
+                     MF_CV5_ACC(vc, k);
+                  }
+               }
+            }
+#undef MF_CV5_ACC
+            size_t off = (size_t)(y * W + x) * 32;
+            *(HVX_Vector *)(dst_blk + off) = v_out0;
+            *(HVX_Vector *)b_max = v_max;
+            *(HVX_Vector *)b_bk  = v_bk;
+            *(HVX_Vector *)b_sum = v_sum;
+            uint8_t *sbase = dst_blk + off + 25;
+            for (int j = 0; j < 4; j++) {
+               uint8_t *sp = sbase + (size_t)j * 32;
+               int bk = b_bk[j * 32];
+               int ms = b_max[j * 32];
+               int sm = (int)(*(const uint16_t *)(b_sum + j * 32));
+               sp[0] = ax_lut[bk];
+               sp[1] = ay_lut[bk];
+               sp[2] = (uint8_t)ms;
+               int m = ms - sm / 25;
+               sp[3] = (uint8_t)(m < 0 ? 0 : m > 255 ? 255 : m);
+            }
+         }
+         continue;
+      }
+
 
       for (int x = 0; x < W; x += 4) {
          const int is_interior = (x >= x_in_lo && x + 4 <= x_in_hi);
@@ -711,39 +1014,7 @@ mf_sad_cv_summary_worker(int tid, void *varg)
                continue;
             }
             const uint8_t *rb = rb_arr[di];
-            if (is_interior && rx == 2) {
-               const size_t xoff = (size_t)x * 32;
-               const HVX_Vector va_p = *(const mf_hvx_uvec *)(ra + xoff - 128);
-               const HVX_Vector va_c = *(const mf_hvx_uvec *)(ra + xoff);
-               const HVX_Vector va_n = *(const mf_hvx_uvec *)(ra + xoff + 128);
-               const HVX_Vector vb_p = *(const mf_hvx_uvec *)(rb + xoff - 128);
-               const HVX_Vector vb_c = *(const mf_hvx_uvec *)(rb + xoff);
-               const HVX_Vector vb_n = *(const mf_hvx_uvec *)(rb + xoff + 128);
-               const HVX_Vector vas[5] = {
-                  Q6_V_valign_VVR(va_n, va_c, 64),
-                  Q6_V_valign_VVR(va_n, va_c, 32),
-                  va_c,
-                  Q6_V_valign_VVR(va_c, va_p, 96),
-                  Q6_V_valign_VVR(va_c, va_p, 64),
-               };
-               const HVX_Vector vbs[5] = {
-                  Q6_V_valign_VVR(vb_c, vb_p, 64),
-                  Q6_V_valign_VVR(vb_c, vb_p, 96),
-                  vb_c,
-                  Q6_V_valign_VVR(vb_n, vb_c, 32),
-                  Q6_V_valign_VVR(vb_n, vb_c, 64),
-               };
-               for (int idx = 0; idx < 5; idx++, k++) {
-                  HVX_Vector vc = mf_sad4_vec(vas[idx], vbs[idx], v255, v_lane0);
-                  int cb = k >> 5;
-                  int c  = k & 31;
-                  v_out[cb] = Q6_V_vor_VV(v_out[cb], c ? Q6_V_vror_VR(vc, 128 - c) : vc);
-                  HVX_VectorPred qgt = Q6_Q_vcmp_gt_VubVub(vc, v_max);
-                  v_max = Q6_Vub_vmax_VubVub(v_max, vc);
-                  v_bk  = Q6_V_vmux_QVV(qgt, Q6_V_vsplat_R(k * 0x01010101), v_bk);
-                  v_sum = Q6_Vh_vadd_VhVh(v_sum, vc);
-               }
-            } else if (is_interior) {
+            if (is_interior) {
                const uint8_t *rap = ra + (size_t)(x + rx) * 32;
                const uint8_t *rbp = rb + (size_t)(x - rx) * 32;
                for (int dx = -rx; dx <= rx; dx++, k++, rap -= 32, rbp += 32) {
@@ -771,7 +1042,7 @@ mf_sad_cv_summary_worker(int tid, void *varg)
          }
          size_t off = (size_t)(y * W + x) * 32;
          for (int cb = 0; cb < ncb; cb++)
-            *(mf_hvx_uvec *)(dst_blk + (size_t)cb * plane + off) = v_out[cb];
+            *(HVX_Vector *)(dst_blk + (size_t)cb * plane + off) = v_out[cb];
 
          *(HVX_Vector *)b_max = v_max;
          *(HVX_Vector *)b_bk  = v_bk;
@@ -783,14 +1054,10 @@ mf_sad_cv_summary_worker(int tid, void *varg)
             int bk = b_bk[j * 32];
             int ms = b_max[j * 32];
             int sm = (int)(*(const uint16_t *)(b_sum + j * 32));
-            int bx = (bk % wx) - rx;
-            int by = (bk / wx) - ry;
-            int ax = 128 + bx * sx;
-            int ay = 128 + by * sy;
-            sp[0] = (uint8_t)(ax < 0 ? 0 : ax > 255 ? 255 : ax);
-            sp[1] = (uint8_t)(ay < 0 ? 0 : ay > 255 ? 255 : ay);
+            sp[0] = ax_lut[bk];
+            sp[1] = ay_lut[bk];
             sp[2] = (uint8_t)ms;
-            int m = ms - (sm / K);
+            int m = ms - (rx == 2 ? sm / 25 : sm / 91);
             sp[3] = (uint8_t)(m < 0 ? 0 : m > 255 ? 255 : m);
          }
       }
@@ -808,40 +1075,62 @@ static void
 mf_warpB_worker(int tid, void *varg)
 {
    const struct mf_warpB_arg *a = varg;
+   const uint8_t * __restrict oa_f = a->oa_f;
+   const uint8_t * __restrict oa_c = a->oa_c;
+   const uint8_t * __restrict f4a_0 = a->f4a_0;
+   const uint8_t * __restrict f4a_1 = a->f4a_1;
+   const uint8_t * __restrict f4b_0 = a->f4b_0;
+   const uint8_t * __restrict f4b_1 = a->f4b_1;
+   uint8_t * __restrict wa4_0 = a->wa4_0;
+   uint8_t * __restrict wa4_1 = a->wa4_1;
+   uint8_t * __restrict wb4_0 = a->wb4_0;
+   uint8_t * __restrict wb4_1 = a->wb4_1;
+   uint8_t * __restrict inB_5 = a->inB_5;
    const int y8_0 = MF_H8 * tid / MF_NT;
    const int y8_1 = MF_H8 * (tid + 1) / MF_NT;
-   uint8_t d5_tmpl[32] __attribute__((aligned(8)));
 
    for (int y8 = y8_0; y8 < y8_1; y8++) {
-      const uint8_t *oaf_r = a->oa_f + (size_t)y8 * MF_W8 * 32;
-      const uint8_t *oac_r = a->oa_c + (size_t)y8 * MF_W8 * 32;
+      const uint8_t *oaf_r = oa_f + (size_t)y8 * MF_W8 * 32;
+      const uint8_t *oac_r = oa_c + (size_t)y8 * MF_W8 * 32;
       for (int x8 = 0; x8 < MF_W8; x8++) {
-         const uint8_t *oa = oaf_r + (size_t)x8 * 32;
-         int q0x = (int)oa[0] - 128, q0y = (int)oa[1] - 128;
-         int q1x = (int)oa[2] - 128, q1y = (int)oa[3] - 128;
-         int s0x = mf_round_half_away(q0x, 8), s0y = mf_round_half_away(q0y, 8);
-         int s1x = mf_round_half_away(q1x, 8), s1y = mf_round_half_away(q1y, 8);
-         copy32(d5_tmpl, oac_r + (size_t)x8 * 32);
-         d5_tmpl[28] = (uint8_t)mf_clamp_i(128 + 24 * (q0x - 8 * s0x), 0, 255);
-         d5_tmpl[29] = (uint8_t)mf_clamp_i(128 + 24 * (q0y - 8 * s0y), 0, 255);
-         d5_tmpl[30] = (uint8_t)mf_clamp_i(128 + 24 * (q1x - 8 * s1x), 0, 255);
-         d5_tmpl[31] = (uint8_t)mf_clamp_i(128 + 24 * (q1y - 8 * s1y), 0, 255);
+         const uint32_t oa4 = *(const uint32_t *)(oaf_r + (size_t)x8 * 32);
+         int q0x = (int)(oa4 & 0xFF) - 128, q0y = (int)((oa4 >> 8) & 0xFF) - 128;
+         int q1x = (int)((oa4 >> 16) & 0xFF) - 128, q1y = (int)(oa4 >> 24) - 128;
+         int s0x = mf_round_away8(q0x), s0y = mf_round_away8(q0y);
+         int s1x = mf_round_away8(q1x), s1y = mf_round_away8(q1y);
+         const uint64_t *cs = (const uint64_t *)(oac_r + (size_t)x8 * 32);
+         const uint64_t w0 = cs[0], w1 = cs[1], w2 = cs[2];
+         const uint32_t res4 =
+            (uint32_t)mf_clamp_i(128 + 24 * (q0x - 8 * s0x), 0, 255) |
+            ((uint32_t)mf_clamp_i(128 + 24 * (q0y - 8 * s0y), 0, 255) << 8) |
+            ((uint32_t)mf_clamp_i(128 + 24 * (q1x - 8 * s1x), 0, 255) << 16) |
+            ((uint32_t)mf_clamp_i(128 + 24 * (q1y - 8 * s1y), 0, 255) << 24);
+         const uint64_t w3 = (cs[3] & 0xFFFFFFFFULL) | ((uint64_t)res4 << 32);
+         int ays[2], bys[2], axs[2], bxs[2];
          for (int dy = 0; dy < 2; dy++) {
             int y = 2 * y8 + dy;
-            int ay = mf_clamp_i(y + s0y, 0, MF_H4 - 1);
-            int by = mf_clamp_i(y + s1y, 0, MF_H4 - 1);
+            ays[dy] = mf_clamp_i(y + s0y, 0, MF_H4 - 1);
+            bys[dy] = mf_clamp_i(y + s1y, 0, MF_H4 - 1);
+         }
+         for (int dx = 0; dx < 2; dx++) {
+            int x = 2 * x8 + dx;
+            axs[dx] = mf_clamp_i(x + s0x, 0, MF_W4 - 1);
+            bxs[dx] = mf_clamp_i(x + s1x, 0, MF_W4 - 1);
+         }
+         for (int dy = 0; dy < 2; dy++) {
+            int y = 2 * y8 + dy;
+            int ay = ays[dy], by = bys[dy];
             for (int dx = 0; dx < 2; dx++) {
                int x = 2 * x8 + dx;
-               int ax = mf_clamp_i(x + s0x, 0, MF_W4 - 1);
-               int bx = mf_clamp_i(x + s1x, 0, MF_W4 - 1);
                size_t di = (size_t)(y * MF_W4 + x) * 32;
-               size_t sa = (size_t)(ay * MF_W4 + ax) * 32;
-               size_t sb = (size_t)(by * MF_W4 + bx) * 32;
-               copy32(a->wa4_0 + di, a->f4a_0 + sa);
-               copy32(a->wa4_1 + di, a->f4a_1 + sa);
-               copy32(a->wb4_0 + di, a->f4b_0 + sb);
-               copy32(a->wb4_1 + di, a->f4b_1 + sb);
-               copy32(a->inB_5 + di, d5_tmpl);
+               size_t sa = (size_t)(ay * MF_W4 + axs[dx]) * 32;
+               size_t sb = (size_t)(by * MF_W4 + bxs[dx]) * 32;
+               copy32(wa4_0 + di, f4a_0 + sa);
+               copy32(wa4_1 + di, f4a_1 + sa);
+               copy32(wb4_0 + di, f4b_0 + sb);
+               copy32(wb4_1 + di, f4b_1 + sb);
+               uint64_t *dw = (uint64_t *)(inB_5 + di);
+               dw[0] = w0; dw[1] = w1; dw[2] = w2; dw[3] = w3;
             }
          }
       }
@@ -860,66 +1149,140 @@ static void
 mf_warpC_worker(int tid, void *varg)
 {
    const struct mf_warpC_arg *a = varg;
+   const uint8_t * __restrict ctxB = a->ctxB;
+   const uint8_t * __restrict f2a = a->f2a;
+   const uint8_t * __restrict f2b = a->f2b;
+   const uint8_t * __restrict rgb2a = a->rgb2a;
+   const uint8_t * __restrict rgb2b = a->rgb2b;
+   uint8_t * __restrict wa2 = a->wa2;
+   uint8_t * __restrict wb2 = a->wb2;
+   uint8_t * __restrict inC_2 = a->inC_2;
+   const int16_t * __restrict q0b = MF.q0B;
+   const int16_t * __restrict q1b = MF.q1B;
    const int y4_0 = MF_H4 * tid / MF_NT;
    const int y4_1 = MF_H4 * (tid + 1) / MF_NT;
-   uint8_t tmpl[32] __attribute__((aligned(8)));
-   memset(tmpl, 0, 9);
 
    for (int y4 = y4_0; y4 < y4_1; y4++) {
-      const int16_t *q0r = MF.q0B + (size_t)y4 * MF_W4 * 2;
-      const int16_t *q1r = MF.q1B + (size_t)y4 * MF_W4 * 2;
-      const uint8_t *cbr = a->ctxB + (size_t)y4 * MF_W4 * 32;
+      const int16_t *q0r = q0b + (size_t)y4 * MF_W4 * 2;
+      const int16_t *q1r = q1b + (size_t)y4 * MF_W4 * 2;
+      const uint8_t *cbr = ctxB + (size_t)y4 * MF_W4 * 32;
+      int rq0x[3], rq0y[3], rq1x[3], rq1y[3];
+      int rs0x[3], rs0y[3], rs1x[3], rs1y[3];
+#define MF_WC_DECODE(IDX, XX) do { \
+         uint32_t _w0 = *(const uint32_t *)(q0r + 2 * (XX)); \
+         uint32_t _w1 = *(const uint32_t *)(q1r + 2 * (XX)); \
+         int _a0 = (int)(int16_t)(_w0 & 0xFFFF); \
+         int _a1 = (int)(int16_t)(_w0 >> 16); \
+         int _b0 = (int)(int16_t)(_w1 & 0xFFFF); \
+         int _b1 = (int)(int16_t)(_w1 >> 16); \
+         rq0x[IDX] = _a0; rq0y[IDX] = _a1; \
+         rq1x[IDX] = _b0; rq1y[IDX] = _b1; \
+         rs0x[IDX] = mf_round_away16(_a0); rs0y[IDX] = mf_round_away16(_a1); \
+         rs1x[IDX] = mf_round_away16(_b0); rs1y[IDX] = mf_round_away16(_b1); \
+      } while (0)
+      MF_WC_DECODE(0, 0);
+      MF_WC_DECODE(1, 1);
+      int ci = 0;
       for (int x4 = 0; x4 < MF_W4; x4++) {
-         int q0x = q0r[2 * x4 + 0], q0y = q0r[2 * x4 + 1];
-         int q1x = q1r[2 * x4 + 0], q1y = q1r[2 * x4 + 1];
-         int s0x = mf_round_half_away(q0x, 16), s0y = mf_round_half_away(q0y, 16);
-         int s1x = mf_round_half_away(q1x, 16), s1y = mf_round_half_away(q1y, 16);
-         const uint8_t *cb_src = cbr + (size_t)x4 * 32;
-         memcpy(tmpl + 9, cb_src, 15);
-         tmpl[24] = (uint8_t)mf_clamp_i(128 + 12 * (q0x - 16 * s0x), 0, 255);
-         tmpl[25] = (uint8_t)mf_clamp_i(128 + 12 * (q0y - 16 * s0y), 0, 255);
-         tmpl[26] = (uint8_t)mf_clamp_i(128 + 12 * (q1x - 16 * s1x), 0, 255);
-         tmpl[27] = (uint8_t)mf_clamp_i(128 + 12 * (q1y - 16 * s1y), 0, 255);
+         int q0x = rq0x[ci], q0y = rq0y[ci];
+         int q1x = rq1x[ci], q1y = rq1y[ci];
+         int s0x = rs0x[ci], s0y = rs0y[ci];
+         int s1x = rs1x[ci], s1y = rs1y[ci];
+         const uint64_t *cs = (const uint64_t *)(cbr + (size_t)x4 * 32);
+         const uint64_t cs0 = cs[0], cs1 = cs[1];
+         const uint64_t ctx_w1 = (cs0 & 0x00FFFFFFFFFFFFFFULL) << 8;
+         const uint64_t ctx_w2 = (cs0 >> 56) |
+                                 ((cs1 & 0x00FFFFFFFFFFFFFFULL) << 8);
+         const uint32_t qres =
+            (uint32_t)mf_clamp_i(128 + 12 * (q0x - 16 * s0x), 0, 255) |
+            ((uint32_t)mf_clamp_i(128 + 12 * (q0y - 16 * s0y), 0, 255) << 8) |
+            ((uint32_t)mf_clamp_i(128 + 12 * (q1x - 16 * s1x), 0, 255) << 16) |
+            ((uint32_t)mf_clamp_i(128 + 12 * (q1y - 16 * s1y), 0, 255) << 24);
+         const uint64_t qword = (uint64_t)qres;
+         int ni = ci >= 1 ? ci - 1 : 2;
          if (x4 + 2 < MF_W4) {
-            int pq0x = q0r[2 * (x4 + 2) + 0], pq0y = q0r[2 * (x4 + 2) + 1];
-            int pq1x = q1r[2 * (x4 + 2) + 0], pq1y = q1r[2 * (x4 + 2) + 1];
-            int ps0x = mf_round_half_away(pq0x, 16), ps0y = mf_round_half_away(pq0y, 16);
-            int ps1x = mf_round_half_away(pq1x, 16), ps1y = mf_round_half_away(pq1y, 16);
-            int pay = mf_clamp_i(2 * y4 + ps0y, 0, MF_H2 - 1);
-            int pby = mf_clamp_i(2 * y4 + ps1y, 0, MF_H2 - 1);
-            int pax = mf_clamp_i(2 * (x4 + 2) + ps0x, 0, MF_W2 - 1);
-            int pbx = mf_clamp_i(2 * (x4 + 2) + ps1x, 0, MF_W2 - 1);
-            mf_dcfetch(a->f2a + (size_t)(pay * MF_W2 + pax) * 32);
-            mf_dcfetch(a->f2b + (size_t)(pby * MF_W2 + pbx) * 32);
-            if (pay + 1 < MF_H2) mf_dcfetch(a->f2a + (size_t)((pay + 1) * MF_W2 + pax) * 32);
-            if (pby + 1 < MF_H2) mf_dcfetch(a->f2b + (size_t)((pby + 1) * MF_W2 + pbx) * 32);
+            MF_WC_DECODE(ni, x4 + 2);
+            int pay = mf_clamp_i(2 * y4 + rs0y[ni], 0, MF_H2 - 1);
+            int pby = mf_clamp_i(2 * y4 + rs1y[ni], 0, MF_H2 - 1);
+            int pax = mf_clamp_i(2 * (x4 + 2) + rs0x[ni], 0, MF_W2 - 1);
+            int pbx = mf_clamp_i(2 * (x4 + 2) + rs1x[ni], 0, MF_W2 - 1);
+            mf_dcfetch(f2a + (size_t)(pay * MF_W2 + pax) * 32);
+            mf_dcfetch(f2b + (size_t)(pby * MF_W2 + pbx) * 32);
+            if (pay + 1 < MF_H2) mf_dcfetch(f2a + (size_t)((pay + 1) * MF_W2 + pax) * 32);
+            if (pby + 1 < MF_H2) mf_dcfetch(f2b + (size_t)((pby + 1) * MF_W2 + pbx) * 32);
+         }
+         int ays[2], bys[2], axs[2], bxs[2];
+         for (int dy = 0; dy < 2; dy++) {
+            int y = 2 * y4 + dy;
+            ays[dy] = mf_clamp_i(y + s0y, 0, MF_H2 - 1);
+            bys[dy] = mf_clamp_i(y + s1y, 0, MF_H2 - 1);
+         }
+         for (int dx = 0; dx < 2; dx++) {
+            int x = 2 * x4 + dx;
+            axs[dx] = mf_clamp_i(x + s0x, 0, MF_W2 - 1);
+            bxs[dx] = mf_clamp_i(x + s1x, 0, MF_W2 - 1);
          }
          for (int dy = 0; dy < 2; dy++) {
             int y = 2 * y4 + dy;
-            int ay = mf_clamp_i(y + s0y, 0, MF_H2 - 1);
-            int by = mf_clamp_i(y + s1y, 0, MF_H2 - 1);
-            const uint8_t *rar = a->rgb2a + (size_t)y * MF_W2 * 4;
-            const uint8_t *rbr = a->rgb2b + (size_t)y * MF_W2 * 4;
+            int ay = ays[dy], by = bys[dy];
+            const uint8_t *rar = rgb2a + (size_t)y * MF_W2 * 4;
+            const uint8_t *rbr = rgb2b + (size_t)y * MF_W2 * 4;
             for (int dx = 0; dx < 2; dx++) {
                int x = 2 * x4 + dx;
-               int ax = mf_clamp_i(x + s0x, 0, MF_W2 - 1);
-               int bx = mf_clamp_i(x + s1x, 0, MF_W2 - 1);
                size_t di = (size_t)(y * MF_W2 + x) * 32;
-               copy32(a->wa2 + di, a->f2a + (size_t)(ay * MF_W2 + ax) * 32);
-               copy32(a->wb2 + di, a->f2b + (size_t)(by * MF_W2 + bx) * 32);
-               const uint8_t *ra = rar + (size_t)x * 4;
-               const uint8_t *rb = rbr + (size_t)x * 4;
-               int dr = abs((int)ra[0] - (int)rb[0]);
-               int dg = abs((int)ra[1] - (int)rb[1]);
-               int db = abs((int)ra[2] - (int)rb[2]);
+               copy32(wa2 + di, f2a + (size_t)(ay * MF_W2 + axs[dx]) * 32);
+               copy32(wb2 + di, f2b + (size_t)(by * MF_W2 + bxs[dx]) * 32);
+               const uint32_t ra = *(const uint32_t *)(rar + (size_t)x * 4);
+               const uint32_t rb = *(const uint32_t *)(rbr + (size_t)x * 4);
+               int dr = abs((int)(ra & 0xFF) - (int)(rb & 0xFF));
+               int dg = abs((int)((ra >> 8) & 0xFF) - (int)((rb >> 8) & 0xFF));
+               int db = abs((int)((ra >> 16) & 0xFF) - (int)((rb >> 16) & 0xFF));
                int dm = dr > dg ? (dr > db ? dr : db) : (dg > db ? dg : db);
-               tmpl[28] = (uint8_t)dr;
-               tmpl[29] = (uint8_t)dg;
-               tmpl[30] = (uint8_t)db;
-               tmpl[31] = (uint8_t)dm;
-               copy32(a->inC_2 + di, tmpl);
+               uint32_t d4 = (uint32_t)dr | ((uint32_t)dg << 8) |
+                             ((uint32_t)db << 16) | ((uint32_t)dm << 24);
+               uint64_t *dw = (uint64_t *)(inC_2 + di);
+               dw[0] = 0; dw[1] = ctx_w1; dw[2] = ctx_w2;
+               dw[3] = qword | ((uint64_t)d4 << 32);
             }
          }
+         ci = ci == 2 ? 0 : ci + 1;
+      }
+#undef MF_WC_DECODE
+   }
+}
+
+/* 4-Thread Level B -> C residual packing (q0B/q1B) */
+struct mf_qconv_arg {
+   const uint8_t *oa_f;
+   const uint8_t *outB;
+};
+
+static void
+mf_qconv_worker(int tid, void *varg)
+{
+   const struct mf_qconv_arg *a = varg;
+   const uint8_t * __restrict oa_f = a->oa_f;
+   const uint8_t * __restrict outB = a->outB;
+   int16_t * __restrict q0b = MF.q0B;
+   int16_t * __restrict q1b = MF.q1B;
+   const int y0 = MF_H4 * tid / MF_NT;
+   const int y1 = MF_H4 * (tid + 1) / MF_NT;
+   for (int y = y0; y < y1; y++) {
+      const uint8_t *oaf_r = oa_f + (size_t)(y >> 1) * MF_W8 * 32;
+      const uint8_t *ob_r = outB + (size_t)y * MF_W4 * 32;
+      int16_t *q0r = q0b + (size_t)y * MF_W4 * 2;
+      int16_t *q1r = q1b + (size_t)y * MF_W4 * 2;
+      uint32_t *q0w = (uint32_t *)q0r;
+      uint32_t *q1w = (uint32_t *)q1r;
+      for (int x = 0; x < MF_W4; x++) {
+         const uint32_t oa4 = *(const uint32_t *)(oaf_r + (size_t)(x >> 1) * 32);
+         const uint32_t ob4 = *(const uint32_t *)(ob_r + (size_t)x * 32);
+         int a0 = 4 * ((int)(oa4 & 0xFF) - 128) + ((int)(ob4 & 0xFF) - 128);
+         int a1 = 4 * ((int)((oa4 >> 8) & 0xFF) - 128) + ((int)((ob4 >> 8) & 0xFF) - 128);
+         int b0 = 4 * ((int)((oa4 >> 16) & 0xFF) - 128) + ((int)((ob4 >> 16) & 0xFF) - 128);
+         int b1 = 4 * ((int)(oa4 >> 24) - 128) + ((int)(ob4 >> 24) - 128);
+         q0w[x] = (uint32_t)(uint16_t)a0 | ((uint32_t)(uint16_t)a1 << 16);
+         q1w[x] = (uint32_t)(uint16_t)b0 | ((uint32_t)(uint16_t)b1 << 16);
       }
    }
 }
@@ -929,6 +1292,116 @@ struct mf_cv3x3_arg {
    const uint8_t *wa2, *wb2;
    uint8_t *inC_2;
 };
+
+static inline __attribute__((always_inline)) void
+mf_cv3x3_di0(HVX_Vector *out, HVX_Vector ap, HVX_Vector ac, HVX_Vector an,
+             HVX_Vector bp, HVX_Vector bc, HVX_Vector bn,
+             HVX_Vector v255, HVX_Vector v_lane0)
+{
+   const HVX_Vector va_r = Q6_V_valign_VVR(an, ac, 32);
+   const HVX_Vector va_l = Q6_V_valign_VVR(ac, ap, 96);
+   const HVX_Vector vb_l = Q6_V_valign_VVR(bc, bp, 96);
+   const HVX_Vector vb_r = Q6_V_valign_VVR(bn, bc, 32);
+   HVX_Vector c0, c1, c2;
+   mf_sad4_batch3(va_r, vb_l, ac, bc, va_l, vb_r, &c0, &c1, &c2, v255, v_lane0);
+   *out = Q6_V_vor_VV(*out, c0);
+   *out = Q6_V_vor_VV(*out, Q6_V_vror_VR(c1, 127));
+   *out = Q6_V_vor_VV(*out, Q6_V_vror_VR(c2, 126));
+}
+
+static inline __attribute__((always_inline)) void
+mf_cv3x3_di3(HVX_Vector *out, HVX_Vector ap, HVX_Vector ac, HVX_Vector an,
+             HVX_Vector bp, HVX_Vector bc, HVX_Vector bn,
+             HVX_Vector v255, HVX_Vector v_lane0)
+{
+   const HVX_Vector va_r = Q6_V_valign_VVR(an, ac, 32);
+   const HVX_Vector va_l = Q6_V_valign_VVR(ac, ap, 96);
+   const HVX_Vector vb_l = Q6_V_valign_VVR(bc, bp, 96);
+   const HVX_Vector vb_r = Q6_V_valign_VVR(bn, bc, 32);
+   HVX_Vector c0, c1, c2;
+   mf_sad4_batch3(va_r, vb_l, ac, bc, va_l, vb_r, &c0, &c1, &c2, v255, v_lane0);
+   *out = Q6_V_vor_VV(*out, Q6_V_vror_VR(c0, 125));
+   *out = Q6_V_vor_VV(*out, Q6_V_vror_VR(c1, 124));
+   *out = Q6_V_vor_VV(*out, Q6_V_vror_VR(c2, 123));
+}
+
+static inline __attribute__((always_inline)) void
+mf_cv3x3_di6(HVX_Vector *out, HVX_Vector ap, HVX_Vector ac, HVX_Vector an,
+             HVX_Vector bp, HVX_Vector bc, HVX_Vector bn,
+             HVX_Vector v255, HVX_Vector v_lane0)
+{
+   const HVX_Vector va_r = Q6_V_valign_VVR(an, ac, 32);
+   const HVX_Vector va_l = Q6_V_valign_VVR(ac, ap, 96);
+   const HVX_Vector vb_l = Q6_V_valign_VVR(bc, bp, 96);
+   const HVX_Vector vb_r = Q6_V_valign_VVR(bn, bc, 32);
+   HVX_Vector c0, c1, c2;
+   mf_sad4_batch3(va_r, vb_l, ac, bc, va_l, vb_r, &c0, &c1, &c2, v255, v_lane0);
+   *out = Q6_V_vor_VV(*out, Q6_V_vror_VR(c0, 122));
+   *out = Q6_V_vor_VV(*out, Q6_V_vror_VR(c1, 121));
+   *out = Q6_V_vor_VV(*out, Q6_V_vror_VR(c2, 120));
+}
+
+static __attribute__((noinline, section(".fsr"))) void
+mf_cv3x3_slow_row(uint8_t *drow, const uint8_t *wa2, const uint8_t *wb2,
+                  int y, int W, int H)
+{
+   const HVX_Vector v_lane0 = *(const HVX_Vector *)mf_lane0_mask;
+   const HVX_Vector v_keep  = *(const HVX_Vector *)mf_cv3x3_keep_mask;
+   const HVX_Vector v255    = Q6_V_vsplat_R(0xFFFFFFFF);
+   const uint8_t *ra_rows[3], *rb_rows[3];
+   for (int d = -1; d <= 1; d++) {
+      int ya = y - d, yb = y + d;
+      if (ya >= 0 && ya < H && yb >= 0 && yb < H) {
+         ra_rows[d + 1] = wa2 + (size_t)ya * W * 32;
+         rb_rows[d + 1] = wb2 + (size_t)yb * W * 32;
+      } else {
+         ra_rows[d + 1] = NULL;
+         rb_rows[d + 1] = NULL;
+      }
+   }
+   HVX_Vector va_p[3], va_c[3], vb_p[3], vb_c[3];
+   for (int di = 0; di < 3; di++) {
+      if (ra_rows[di]) {
+         va_p[di] = *(const HVX_Vector *)(ra_rows[di]);
+         va_c[di] = *(const HVX_Vector *)(ra_rows[di] + 128);
+         vb_p[di] = *(const HVX_Vector *)(rb_rows[di]);
+         vb_c[di] = *(const HVX_Vector *)(rb_rows[di] + 128);
+      }
+   }
+   for (int x = 0; x < W; x += 4) {
+      const size_t xoff = (size_t)x * 32;
+      HVX_Vector v_out = Q6_V_vand_VV(*(const HVX_Vector *)(drow + xoff), v_keep);
+      const int border = (x == 0 || x == W - 4);
+      for (int di = 0; di < 3; di++) {
+         const uint8_t *ra = ra_rows[di], *rb = rb_rows[di];
+         if (!ra) continue;
+         const int k0 = di * 3;
+         if (!border) {
+            const HVX_Vector va_n = *(const HVX_Vector *)(ra + xoff + 128);
+            const HVX_Vector vb_n = *(const HVX_Vector *)(rb + xoff + 128);
+            const HVX_Vector va_r = Q6_V_valign_VVR(va_n, va_c[di], 32);
+            const HVX_Vector va_l = Q6_V_valign_VVR(va_c[di], va_p[di], 96);
+            const HVX_Vector vb_l = Q6_V_valign_VVR(vb_c[di], vb_p[di], 96);
+            const HVX_Vector vb_r = Q6_V_valign_VVR(vb_n, vb_c[di], 32);
+            HVX_Vector c0, c1, c2;
+            mf_sad4_batch3(va_r, vb_l, va_c[di], vb_c[di], va_l, vb_r,
+                           &c0, &c1, &c2, v255, v_lane0);
+            v_out = Q6_V_vor_VV(v_out, k0 ? Q6_V_vror_VR(c0, 128 - k0) : c0);
+            v_out = Q6_V_vor_VV(v_out, Q6_V_vror_VR(c1, 128 - (k0 + 1)));
+            v_out = Q6_V_vor_VV(v_out, Q6_V_vror_VR(c2, 128 - (k0 + 2)));
+            va_p[di] = va_c[di]; va_c[di] = va_n;
+            vb_p[di] = vb_c[di]; vb_c[di] = vb_n;
+         } else {
+            for (int dx = -1; dx <= 1; dx++) {
+               int k = k0 + dx + 1;
+               HVX_Vector vc = mf_sad4_border(ra, rb, x, dx, W, v255, v_lane0);
+               v_out = Q6_V_vor_VV(v_out, k ? Q6_V_vror_VR(vc, 128 - k) : vc);
+            }
+         }
+      }
+      *(HVX_Vector *)(drow + xoff) = v_out;
+   }
+}
 
 static void
 mf_cv3x3_worker(int tid, void *varg)
@@ -946,85 +1419,62 @@ mf_cv3x3_worker(int tid, void *varg)
    const HVX_Vector v255    = Q6_V_vsplat_R(0xFFFFFFFF);
 
    for (int y = y0; y < y1; y++) {
-      const uint8_t *ra_rows[3], *rb_rows[3];
-      for (int d = -1; d <= 1; d++) {
-         int ya = y - d, yb = y + d;
-         if (ya >= 0 && ya < H && yb >= 0 && yb < H) {
-            ra_rows[d + 1] = wa2 + (size_t)ya * W * 32;
-            rb_rows[d + 1] = wb2 + (size_t)yb * W * 32;
-         } else {
-            ra_rows[d + 1] = NULL;
-            rb_rows[d + 1] = NULL;
-         }
-      }
       uint8_t *drow = inC_2 + (size_t)y * W * 32;
-
-      /* x = 0 (left border) */
-      {
-         HVX_Vector v_out = Q6_V_vand_VV(*(const mf_hvx_uvec *)drow, v_keep);
+      if (y == 0 || y + 1 >= H) {
+         mf_cv3x3_slow_row(drow, wa2, wb2, y, W, H);
+         continue;
+      }
+      const uint8_t *a0 = wa2 + (size_t)(y + 1) * W * 32;
+      const uint8_t *a1 = wa2 + (size_t)y * W * 32;
+      const uint8_t *a2 = wa2 + (size_t)(y - 1) * W * 32;
+      const uint8_t *b0 = wb2 + (size_t)(y - 1) * W * 32;
+      const uint8_t *b1 = wb2 + (size_t)y * W * 32;
+      const uint8_t *b2 = wb2 + (size_t)(y + 1) * W * 32;
+      /* left/right border columns */
+      const uint8_t *ra_rows[3] = { a0, a1, a2 };
+      const uint8_t *rb_rows[3] = { b0, b1, b2 };
+      for (int bx = 0; bx < 2; bx++) {
+         int x = bx ? W - 4 : 0;
+         HVX_Vector v_out = Q6_V_vand_VV(*(const HVX_Vector *)(drow + (size_t)x * 32), v_keep);
          for (int di = 0; di < 3; di++) {
             const uint8_t *ra = ra_rows[di], *rb = rb_rows[di];
-            if (!ra) continue;
             for (int dx = -1; dx <= 1; dx++) {
-               int k = di * 3 + (dx + 1);
-               HVX_Vector vc = mf_sad4_border(ra, rb, 0, dx, W, v255, v_lane0);
-               v_out = Q6_V_vor_VV(v_out, k ? Q6_V_vror_VR(vc, 128 - k) : vc);
-            }
-         }
-         *(mf_hvx_uvec *)drow = v_out;
-      }
-
-      /* x = 4 .. W - 8 (aligned 3-vector sliding-window fast path: 3x fewer loads!) */
-      {
-         HVX_Vector va_p[3], va_c[3], vb_p[3], vb_c[3];
-         for (int di = 0; di < 3; di++) {
-            if (ra_rows[di]) {
-               va_p[di] = *(const mf_hvx_uvec *)(ra_rows[di]);
-               va_c[di] = *(const mf_hvx_uvec *)(ra_rows[di] + 128);
-               vb_p[di] = *(const mf_hvx_uvec *)(rb_rows[di]);
-               vb_c[di] = *(const mf_hvx_uvec *)(rb_rows[di] + 128);
-            }
-         }
-         for (int x = 4; x < W - 4; x += 4) {
-            const size_t xoff = (size_t)x * 32;
-            HVX_Vector v_out = Q6_V_vand_VV(*(const mf_hvx_uvec *)(drow + xoff), v_keep);
-            for (int di = 0; di < 3; di++) {
-               const uint8_t *ra = ra_rows[di], *rb = rb_rows[di];
-               if (!ra) continue;
-               const HVX_Vector va_n = *(const mf_hvx_uvec *)(ra + xoff + 128);
-               const HVX_Vector vb_n = *(const mf_hvx_uvec *)(rb + xoff + 128);
-               const HVX_Vector va_r = Q6_V_valign_VVR(va_n, va_c[di], 32);
-               const HVX_Vector va_l = Q6_V_valign_VVR(va_c[di], va_p[di], 96);
-               const HVX_Vector vb_l = Q6_V_valign_VVR(vb_c[di], vb_p[di], 96);
-               const HVX_Vector vb_r = Q6_V_valign_VVR(vb_n, vb_c[di], 32);
-               int k0 = di * 3;
-               HVX_Vector c0 = mf_sad4_vec(va_r,     vb_l,     v255, v_lane0);
-               HVX_Vector c1 = mf_sad4_vec(va_c[di], vb_c[di], v255, v_lane0);
-               HVX_Vector c2 = mf_sad4_vec(va_l,     vb_r,     v255, v_lane0);
-               v_out = Q6_V_vor_VV(v_out, k0 ? Q6_V_vror_VR(c0, 128 - k0) : c0);
-               v_out = Q6_V_vor_VV(v_out, Q6_V_vror_VR(c1, 128 - (k0 + 1)));
-               v_out = Q6_V_vor_VV(v_out, Q6_V_vror_VR(c2, 128 - (k0 + 2)));
-               va_p[di] = va_c[di]; va_c[di] = va_n;
-               vb_p[di] = vb_c[di]; vb_c[di] = vb_n;
-            }
-            *(mf_hvx_uvec *)(drow + xoff) = v_out;
-         }
-      }
-
-      /* x = W - 4 (right border) */
-      {
-         int x = W - 4;
-         HVX_Vector v_out = Q6_V_vand_VV(*(const mf_hvx_uvec *)(drow + (size_t)x * 32), v_keep);
-         for (int di = 0; di < 3; di++) {
-            const uint8_t *ra = ra_rows[di], *rb = rb_rows[di];
-            if (!ra) continue;
-            for (int dx = -1; dx <= 1; dx++) {
-               int k = di * 3 + (dx + 1);
+               int k = di * 3 + dx + 1;
                HVX_Vector vc = mf_sad4_border(ra, rb, x, dx, W, v255, v_lane0);
                v_out = Q6_V_vor_VV(v_out, k ? Q6_V_vror_VR(vc, 128 - k) : vc);
             }
          }
-         *(mf_hvx_uvec *)(drow + (size_t)x * 32) = v_out;
+         *(HVX_Vector *)(drow + (size_t)x * 32) = v_out;
+      }
+      /* x = 4 .. W - 8 : 3 rows unrolled, branch-free sliding window */
+      HVX_Vector a0p = *(const HVX_Vector *)(a0);
+      HVX_Vector a0c = *(const HVX_Vector *)(a0 + 128);
+      HVX_Vector b0p = *(const HVX_Vector *)(b0);
+      HVX_Vector b0c = *(const HVX_Vector *)(b0 + 128);
+      HVX_Vector a1p = *(const HVX_Vector *)(a1);
+      HVX_Vector a1c = *(const HVX_Vector *)(a1 + 128);
+      HVX_Vector b1p = *(const HVX_Vector *)(b1);
+      HVX_Vector b1c = *(const HVX_Vector *)(b1 + 128);
+      HVX_Vector a2p = *(const HVX_Vector *)(a2);
+      HVX_Vector a2c = *(const HVX_Vector *)(a2 + 128);
+      HVX_Vector b2p = *(const HVX_Vector *)(b2);
+      HVX_Vector b2c = *(const HVX_Vector *)(b2 + 128);
+      for (int x = 4; x < W - 4; x += 4) {
+         const size_t xoff = (size_t)x * 32;
+         HVX_Vector v_out = Q6_V_vand_VV(*(const HVX_Vector *)(drow + xoff), v_keep);
+         const HVX_Vector a0n = *(const HVX_Vector *)(a0 + xoff + 128);
+         const HVX_Vector b0n = *(const HVX_Vector *)(b0 + xoff + 128);
+         const HVX_Vector a1n = *(const HVX_Vector *)(a1 + xoff + 128);
+         const HVX_Vector b1n = *(const HVX_Vector *)(b1 + xoff + 128);
+         const HVX_Vector a2n = *(const HVX_Vector *)(a2 + xoff + 128);
+         const HVX_Vector b2n = *(const HVX_Vector *)(b2 + xoff + 128);
+         mf_cv3x3_di0(&v_out, a0p, a0c, a0n, b0p, b0c, b0n, v255, v_lane0);
+         mf_cv3x3_di3(&v_out, a1p, a1c, a1n, b1p, b1c, b1n, v255, v_lane0);
+         mf_cv3x3_di6(&v_out, a2p, a2c, a2n, b2p, b2c, b2n, v255, v_lane0);
+         *(HVX_Vector *)(drow + xoff) = v_out;
+         a0p = a0c; a0c = a0n; b0p = b0c; b0c = b0n;
+         a1p = a1c; a1c = a1n; b1p = b1c; b1c = b1n;
+         a2p = a2c; a2c = a2n; b2p = b2c; b2c = b2n;
       }
    }
 }
@@ -1301,34 +1751,22 @@ run_mf_job(struct mf_job *mj)
    if (S.slot[0].used && S.slot[0].off == 0)
       sr_w_end = (S.slot[0].size + BLK - 1) & ~(size_t)(BLK - 1);
 
-   /* Place all 8 MF stages' weights at the TOP of VTCM.  The MF work rings,
-    * Level B/C scratch buffers (blk_a/blk_b) and Level B->C flow cache
-    * (q0B/q1B) all live in 1-cycle VTCM below the weights.  FSR Lite uses
-    * [0x31000000, 0x31540000) and only preserves the packed weights above that,
-    * which is fine: these buffers are scratch rebuilt every frame, while the
-    * persistent feature cache stays in DDR (or the preserved region). */
+   /* VTCM layout (8 MB):
+    *   [top - tot_st_w, top)              : packed stage weights (preserved by FSR)
+    *   [mf_work_base, +max_work)          : MF wavefront rings (scratch per frame)
+    *   [sr_w_end, sr_w_end + p2)          : encoder scratch enc_blk (per frame)
+    * FSR Lite uses [0, ~0x540000) and preserves the packed weights above it,
+    * so alternating FSR/MFNet does not repack weights.  Encoder scratch and
+    * wavefront rings are rebuilt every frame.  Level B/C buffers (blk_a/blk_b),
+    * q0B/q1B and persistent feature caches (f2/f4/f8/p8/rgb2/prev_outA) stay in
+    * cached DDR: moving the large buffers into VTCM slowed HMX/HVX stages due to
+    * VTCM bandwidth contention, and low-address wavefront rings hurt HMX badly. */
    const size_t p2_bytes = (size_t)MF_H2 * MF_W2 * 32;
-   const size_t blka_bytes = 3 * p2_bytes;
-   const size_t blkb_bytes = 1 * p2_bytes;
-   const size_t qbytes = (size_t)MF_H4 * MF_W4 * 2 * sizeof(int16_t) * 2;
-   const size_t work_al = (max_work + BLK - 1) & ~(size_t)(BLK - 1);
-   const size_t vt_blka_off = work_al;
-   const size_t vt_blkb_off = vt_blka_off + blka_bytes;
-   const size_t vt_q_off = (vt_blkb_off + blkb_bytes + (size_t)BLK - 1) &
-                           ~(size_t)(BLK - 1);
-   const size_t vt_transient_bytes = (vt_q_off + qbytes + BLK - 1) & ~(size_t)(BLK - 1);
+   const size_t work_al = (max_work + 127) & ~(size_t)127;
 
-   int all_fit = 0, vt_work = 0;
+   int all_fit = 0;
    size_t mf_w_base = 0, mf_work_base = 0;
-   if (S.vtcm_size >= sr_w_end + tot_st_w + vt_transient_bytes + 2 * BLK) {
-      mf_w_base = (S.vtcm_size - tot_st_w) & ~(size_t)(BLK - 1);
-      if (sr_w_end + vt_transient_bytes <= mf_w_base) {
-         mf_work_base = sr_w_end;
-         all_fit = 1;
-         vt_work = 1;
-      }
-   }
-   if (!all_fit && S.vtcm_size >= sr_w_end + tot_st_w + max_work + 2 * BLK) {
+   if (S.vtcm_size >= sr_w_end + tot_st_w + max_work + 2 * BLK) {
       mf_w_base = (S.vtcm_size - tot_st_w) & ~(size_t)(BLK - 1);
       mf_work_base = (mf_w_base - max_work) & ~(size_t)(BLK - 1);
       if (mf_work_base >= sr_w_end)
@@ -1382,11 +1820,14 @@ run_mf_job(struct mf_job *mj)
 
    uint8_t *blk_a = MF.blk_a;
    uint8_t *blk_b = MF.blk_b;
-   if (vt_work) {
-      blk_a = S.vtcm + mf_work_base + vt_blka_off;
-      blk_b = S.vtcm + mf_work_base + vt_blkb_off;
-      MF.q0B = (int16_t *)(S.vtcm + mf_work_base + vt_q_off);
-      MF.q1B = MF.q0B + (size_t)MF_H4 * MF_W4 * 2;
+   uint8_t *enc_blk = blk_a;
+   if (all_fit && sr_w_end + p2_bytes <= mf_work_base) {
+      enc_blk = S.vtcm + sr_w_end;
+      if (NSLOT > 1 && S.slot[1].used &&
+          S.slot[1].off + S.slot[1].size > sr_w_end)
+         S.slot[1].used = 0;
+      if (S.work_end > sr_w_end)
+         S.cur_slot = -1;
    }
 
    /* Start 3 HVX helper threads for this frame (joined cleanly before return!) */
@@ -1438,16 +1879,16 @@ run_mf_job(struct mf_job *mj)
    const int cur = MF.cur_idx;
    const int prv = 1 - cur;
 
-   /* E1 (with fused RGB2 extraction on helper!) -> F2[cur] -> 4-thread s2d -> blk_a */
+   /* E1 (with fused RGB2 extraction on helper!) -> F2[cur] -> 4-thread s2d -> enc_blk */
    RUN_ST_EX(0, mj->in, 1, MF.rgb2[cur], MF.f2[cur], 0);
-   mf_s2d_mt(&pool, MF.f2[cur], blk_a, MF_W2, MF_H2, 1);
+   mf_s2d_mt(&pool, MF.f2[cur], enc_blk, MF_W2, MF_H2, 1);
 
-   /* E2 -> F4[cur] -> 4-thread s2d -> blk_a */
-   RUN_ST_EX(1, blk_a, 0, NULL, MF.f4[cur], 0);
-   mf_s2d_mt(&pool, MF.f4[cur], blk_a, MF_W4, MF_H4, 2);
+   /* E2 -> F4[cur] -> 4-thread s2d -> enc_blk */
+   RUN_ST_EX(1, enc_blk, 0, NULL, MF.f4[cur], 0);
+   mf_s2d_mt(&pool, MF.f4[cur], enc_blk, MF_W4, MF_H4, 2);
 
    /* E3 -> F8[cur], proj -> P8[cur] */
-   RUN_ST_EX(2, blk_a, 0, NULL, MF.f8[cur], 0);
+   RUN_ST_EX(2, enc_blk, 0, NULL, MF.f8[cur], 0);
    RUN_ST_EX(3, MF.f8[cur], 0, NULL, MF.p8[cur], 0);
 
    uint64_t t1 = HAP_perf_get_time_us();
@@ -1531,19 +1972,9 @@ run_mf_job(struct mf_job *mj)
    /* ---- 5. Level B (120x68) ---- */
    uint8_t *outB_blk = blk_b + 2 * p8;
    RUN_ST_EX(6, blk_a, 0, NULL, outB_blk, 0);
-   for (int y = 0; y < MF_H4; y++) {
-      const uint8_t *oaf_r = oa_f + (size_t)(y >> 1) * MF_W8 * 32;
-      const uint8_t *ob_r = outB_blk + (size_t)y * MF_W4 * 32;
-      int16_t *q0r = MF.q0B + (size_t)y * MF_W4 * 2;
-      int16_t *q1r = MF.q1B + (size_t)y * MF_W4 * 2;
-      for (int x = 0; x < MF_W4; x++) {
-         const uint8_t *oa = oaf_r + (size_t)(x >> 1) * 32;
-         const uint8_t *ob = ob_r + (size_t)x * 32;
-         q0r[2 * x + 0] = (int16_t)(4 * ((int)oa[0] - 128) + ((int)ob[0] - 128));
-         q0r[2 * x + 1] = (int16_t)(4 * ((int)oa[1] - 128) + ((int)ob[1] - 128));
-         q1r[2 * x + 0] = (int16_t)(4 * ((int)oa[2] - 128) + ((int)ob[2] - 128));
-         q1r[2 * x + 1] = (int16_t)(4 * ((int)oa[3] - 128) + ((int)ob[3] - 128));
-      }
+   {
+      struct mf_qconv_arg qa = { oa_f, outB_blk };
+      mf_parallel_4(&pool, mf_qconv_worker, &qa);
    }
    const uint8_t *ctxB = outB_blk + p4;
    uint64_t t5 = HAP_perf_get_time_us();
