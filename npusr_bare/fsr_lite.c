@@ -676,7 +676,6 @@ static void fsr_l1_f_row(uint8_t *r_tmp_row, const uint8_t *m1_row,
             d[8 + k] = Q6_V_lo_W(Q6_W_vshuff_VVR(t1, t0, 64));
         }
     }
-    fsr_sync();
 }
 
 static void fsr_l1_d_ring(uint8_t *d0_slot, const uint8_t *cr0, const uint8_t *cr1) {
@@ -694,7 +693,6 @@ static void fsr_l1_d_ring(uint8_t *d0_slot, const uint8_t *cr0, const uint8_t *c
     fsr_sync();
     fsr_hmx_unlock();
     fsr_combine_shifts_row(d0_slot, FSR_G2, 1);
-    fsr_sync();
 }
 
 static void fsr_3x3_row(uint8_t *dst_row, const uint8_t *r0, const uint8_t *r1,
@@ -720,7 +718,6 @@ static void fsr_3x3_row(uint8_t *dst_row, const uint8_t *r0, const uint8_t *r1,
         fsr_combine_block(dst_row + (size_t)g * FBLK,
                           fsr_tp0(g), fsr_tp1(g), 0, m);
     }
-    fsr_sync();
 }
 
 static void fsr_1x1_2out_row(uint8_t *dst_row, const uint8_t *src_row,
@@ -747,7 +744,6 @@ static void fsr_1x1_2out_row(uint8_t *dst_row, const uint8_t *src_row,
         fsr_combine_block(dst_row + (size_t)(g * 2 + 1) * FBLK,
                           fsr_tp0(k + 1), fsr_tp1(k + 1), relu, 0);
     }
-    fsr_sync();
 }
 
 static void fsr_l2_f_row(uint8_t *e0_slot, const uint8_t *m2_row,
@@ -909,39 +905,39 @@ static void fsr_lowres_step(uint8_t *out, int t, int Y0, int Y1, uint64_t *dbg) 
     if (t >= Ye0 + 1 && t <= Ye1 + 1) {
         int y = t - 1;
         fsr_mark_row((uint32_t)(y + 1000), 0x50);
-        t1 = fsr_us();
+        t1 = ocdsp_read_pcycle();
         fsr_3x3_row(c2_row, fsr_d0_ptr(t - 2), fsr_d0_ptr(t - 1), fsr_d0_ptr(t),
                     fsr_d0_ptr(y),
                     FSR_W_L2C3_OB0_W, FSR_W_L2C3_OB0_B0, FSR_W_L2C3_OB0_B1);
-        dbg[5] += fsr_us() - t1;
+        dbg[5] += ocdsp_read_pcycle() - t1;
         fsr_mark_row((uint32_t)(y + 1000), 0x51);
-        t1 = fsr_us();
+        t1 = ocdsp_read_pcycle();
         fsr_1x1_2out_row(m2_row, c2_row,
                          FSR_W_L2E_OB0_W, FSR_W_L2E_OB0_B0, FSR_W_L2E_OB0_B1,
                          FSR_W_L2E_OB1_W, FSR_W_L2E_OB1_B0, FSR_W_L2E_OB1_B1, 1);
         fsr_l2_f_row(fsr_e0_slot(y), m2_row, fsr_d0_ptr(y));
-        dbg[6] += fsr_us() - t1;
+        dbg[6] += ocdsp_read_pcycle() - t1;
         fsr_mark_row((uint32_t)(y + 1000), 0x52);
     }
     if (t >= Y0 + 2 && t <= Y1 + 1) {
         int y = t - 2;
         fsr_mark_row((uint32_t)(y + 2000), 0x60);
-        t1 = fsr_us();
+        t1 = ocdsp_read_pcycle();
         fsr_3x3_row(c2_row, fsr_e0_ptr(t - 3), fsr_e0_ptr(t - 2), fsr_e0_ptr(t - 1),
                     fsr_e0_ptr(y),
                     FSR_W_L3C3_OB0_W, FSR_W_L3C3_OB0_B0, FSR_W_L3C3_OB0_B1);
-        dbg[5] += fsr_us() - t1;
+        dbg[5] += ocdsp_read_pcycle() - t1;
         fsr_mark_row((uint32_t)(y + 2000), 0x61);
-        t1 = fsr_us();
+        t1 = ocdsp_read_pcycle();
         fsr_1x1_2out_row(m2_row, c2_row,
                          FSR_W_L3E_OB0_W, FSR_W_L3E_OB0_B0, FSR_W_L3E_OB0_B1,
                          FSR_W_L3E_OB1_W, FSR_W_L3E_OB1_B0, FSR_W_L3E_OB1_B1, 1);
         fsr_l3_f_row(c2_row, m2_row, fsr_e0_ptr(y));
-        dbg[6] += fsr_us() - t1;
+        dbg[6] += ocdsp_read_pcycle() - t1;
         fsr_mark_row((uint32_t)(y + 2000), 0x62);
-        t1 = fsr_us();
+        t1 = ocdsp_read_pcycle();
         fsr_l3_up_row(out, y, c2_row, fsr_r_row(y, 0), fsr_r_row(y, 1));
-        dbg[7] += fsr_us() - t1;
+        dbg[7] += ocdsp_read_pcycle() - t1;
         fsr_mark_row((uint32_t)(y + 2000), 0x63);
     }
 }
@@ -953,6 +949,7 @@ static void fsr_fused_band(uint8_t *out, const uint8_t *in, int Y0, int Y1,
     uint8_t *h1_row = VT_PTR(WO_H1_ROW);
     uint8_t *m1_row = VT_PTR(WO_M1_ROW);
     uint64_t ti = 0, tc = 0, te = 0, tf = 0, td = 0, t1;
+    uint64_t ldbg[8] = {0};
     fsr_mark(0x20);
     uint32_t *ust = (uint32_t *)VT_PTR(WO_UP_STATE);
     ust[0] = 0;
@@ -963,7 +960,7 @@ static void fsr_fused_band(uint8_t *out, const uint8_t *in, int Y0, int Y1,
     int Yd1 = Y1 + 1; if (Yd1 >= FSR_H2) Yd1 = FSR_H2 - 1;
     int cy0 = 2 * Yd0;
     int cy1 = 2 * Yd1 + 1;
-    t1 = fsr_us();
+    t1 = ocdsp_read_pcycle();
     if (cy0 > 0)
         fsr_load_input_row(ring + (size_t)((cy0 - 1) % 3) * WO_FULL_ROW_BYTES,
                            in, cy0 - 1, 0);
@@ -972,7 +969,7 @@ static void fsr_fused_band(uint8_t *out, const uint8_t *in, int Y0, int Y1,
         fsr_load_input_row(ring + (size_t)((cy0 + 1) % 3) * WO_FULL_ROW_BYTES,
                            in, cy0 + 1, 0);
     fsr_sync();
-    ti += fsr_us() - t1;
+    ti += ocdsp_read_pcycle() - t1;
     fsr_mark_row((uint32_t)cy0, 0x22);
     for (int y = cy0; y <= cy1; y++) {
         const uint8_t *rows[3];
@@ -981,60 +978,61 @@ static void fsr_fused_band(uint8_t *out, const uint8_t *in, int Y0, int Y1,
         rows[2] = y + 1 < FSR_H ? ring + (size_t)((y + 1) % 3) * WO_FULL_ROW_BYTES : zero;
 
         fsr_mark_row((uint32_t)y, 0x44);
-        t1 = fsr_us();
+        t1 = ocdsp_read_pcycle();
         fsr_l1_c3_row(h1_row, rows[0], rows[1], rows[2]);
-        tc += fsr_us() - t1;
+        tc += ocdsp_read_pcycle() - t1;
 
         int ny = y + 2;
         int have_next = (ny <= cy1 + 1) && (ny < FSR_H);
         if (have_next) {
             if (ust[0]) { fsr_dma_wait(); ust[0] = 0; }
-            t1 = fsr_us();
+            t1 = ocdsp_read_pcycle();
             fsr_input_dma_start(in, ny);
-            ti += fsr_us() - t1;
+            ti += ocdsp_read_pcycle() - t1;
         }
 
         fsr_mark_row((uint32_t)y, 0x45);
-        t1 = fsr_us();
+        t1 = ocdsp_read_pcycle();
         fsr_l1_e_row(m1_row, h1_row);
-        te += fsr_us() - t1;
+        te += ocdsp_read_pcycle() - t1;
 
         fsr_mark_row((uint32_t)y, 0x46);
-        t1 = fsr_us();
+        t1 = ocdsp_read_pcycle();
         int Y = y >> 1;
         uint8_t *cr = fsr_r_row(Y, y & 1);
         fsr_l1_f_row(m1_row, m1_row, rows[1], cr);
-        tf += fsr_us() - t1;
+        tf += ocdsp_read_pcycle() - t1;
 
         if (have_next) {
-            t1 = fsr_us();
+            t1 = ocdsp_read_pcycle();
             fsr_dma_wait();
             fsr_sync();
             fsr_mark_row((uint32_t)ny, 0x42);
             fsr_input_pack_row(ring + (size_t)(ny % 3) * WO_FULL_ROW_BYTES, ny);
-            fsr_sync();
-            ti += fsr_us() - t1;
+            ti += ocdsp_read_pcycle() - t1;
         }
 
         if (y & 1) {
             fsr_mark_row((uint32_t)Y, 0x47);
-            t1 = fsr_us();
+            t1 = ocdsp_read_pcycle();
             fsr_l1_d_ring(fsr_d0_slot(Y), fsr_r_row(Y, 0), fsr_r_row(Y, 1));
-            td += fsr_us() - t1;
+            td += ocdsp_read_pcycle() - t1;
             fsr_mark_row((uint32_t)Y, 0x48);
-            fsr_lowres_step(out, Y, Y0, Y1, dbg);
+            fsr_lowres_step(out, Y, Y0, Y1, ldbg);
             fsr_mark_row((uint32_t)Y, 0x49);
         }
     }
     fsr_mark(0x4a);
     int t_end = Y1 + 1;
     for (int t = Yd1 + 1; t <= t_end; t++)
-        fsr_lowres_step(out, t, Y0, Y1, dbg);
+        fsr_lowres_step(out, t, Y0, Y1, ldbg);
     if (ust[0]) {
         fsr_dma_wait();
         ust[0] = 0;
     }
-    dbg[0] += ti; dbg[1] += tc; dbg[2] += te; dbg[3] += tf; dbg[4] += td;
+    dbg[0] += ti / 1402ULL; dbg[1] += tc / 1402ULL; dbg[2] += te / 1402ULL;
+    dbg[3] += tf / 1402ULL; dbg[4] += td / 1402ULL;
+    dbg[5] += ldbg[5] / 1402ULL; dbg[6] += ldbg[6] / 1402ULL; dbg[7] += ldbg[7] / 1402ULL;
     fsr_mark(0x4b);
 }
 
