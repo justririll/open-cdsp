@@ -8,6 +8,8 @@ edition = "2024"
 # CMD_TCM_BANK_ON/OFF / CMD_DOT_I8_HVX once and log results to the mailbox.
 # Intended for hexagon-sim validation (cargo build --features selftest).
 selftest = []
+# Diagnostic firmware for the paired ik_llama MoE verifier.
+moe-trace = []
 # Boot-time single-thread matvec micro-benchmark for hexagon-sim: fills a
 # synthetic Q4-super W/X/Y in VTCM (same pattern as tools/bench-shapes.c on
 # the box: q=0x99, d=1.0f, x=1) and times matvec_q4_super_slice per shape.

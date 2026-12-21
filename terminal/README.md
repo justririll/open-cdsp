@@ -1,6 +1,6 @@
 # OpenCDSP Fluid
 
-A Linux PTY terminal for the X1E Vivobook. The 80 by 24 grid maps to
+A Linux PTY terminal for Snapdragon X Elite (`x1e80100`). The 80 by 24 grid maps to
 1920 by 1152 pixels by default on firmware 8. Glyphs use native 24 by 48
 masks. The fluid background is shaded at 960 by 576 and expanded with HVX.
 Firmware 7 and the scripted demo modes retain 960 by 576. The shell, libvterm and SDL presentation run on Linux.

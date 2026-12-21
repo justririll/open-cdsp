@@ -83,3 +83,15 @@ sr_cvt_store:
 	{ mxmem(r0, r2) = cvt }
 	{ jumpr r31 }
 	.size sr_cvt_store, .-sr_cvt_store
+
+	.p2align 4
+	.global sr_cvt_store_retain
+	.type sr_cvt_store_retain, @function
+/* sr_cvt_store_retain(out, sel): like sr_cvt_store but r1 has acc bit0=1
+ * (retain accumulator; r1 also selects bias register set in bits 13:12) */
+sr_cvt_store_retain:
+	{ r2 = #0 }
+	{ cvt.ub = acc(r1) }
+	{ mxmem(r0, r2) = cvt }
+	{ jumpr r31 }
+	.size sr_cvt_store_retain, .-sr_cvt_store_retain

@@ -213,10 +213,10 @@ int main(int argc, char **argv) {
     int child = -1;
     if (demo) {
         const char *prompt =
-            "  \033[38;2;112;244;220mguest@vivobook\033[0m  ~  \033[38;2;246;150;255m»\033[0m  ";
+            "  \033[38;2;112;244;220mguest@x1e\033[0m  ~  \033[38;2;246;150;255m»\033[0m  ";
         vterm_input_write(vt, prompt, strlen(prompt));
     } else {
-        // Use server-side decoration on the Vivobook Wayland compositor.
+        // Prefer server-side decorations under Wayland compositors.
         SDL_SetHint("SDL_VIDEO_WAYLAND_ALLOW_LIBDECOR", "0");
         if (SDL_Init(SDL_INIT_VIDEO) < 0)
             goto sdl_error;
@@ -294,7 +294,7 @@ int main(int argc, char **argv) {
         if (demo) {
             static const char command[] = "echo 'Привет, мир!'";
             static const char reply[] =
-                "\r\n  Привет, мир!\r\n\r\n  \033[38;2;112;244;220mguest@vivobook\033[0m  ~  $ ";
+                "\r\n  Hello, world!\r\n\r\n  \033[38;2;112;244;220mguest@x1e\033[0m  ~  $ ";
             static size_t index;
             if (frame.frame >= 6 && frame.frame % 3 == 0 && index < sizeof(command) - 1) {
                 size_t start = index++;

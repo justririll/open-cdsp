@@ -46,6 +46,7 @@
 #define MAX_ICC_PATHS     4
 
 struct open_cdsp_buf {
+	bool weights_only;
 	bool is_phys;
 	bool is_dmabuf;
 	int cb_idx;
@@ -109,9 +110,22 @@ static void open_cdsp_set_nsp_boost(bool enable)
 				platform_device_unregister(g_nsp_pdev);
 				g_nsp_pdev = NULL;
 			} else {
-				pm_runtime_get_sync(g_nsp_pd);
-				dev_pm_genpd_set_performance_state(g_nsp_pd, 416); /* TURBO_L1 */
-				pr_info("open_cdsp: nsp rail boosted to TURBO_L1 (416)\n");
+				int ret = pm_runtime_resume_and_get(g_nsp_pd);
+
+				if (ret >= 0) {
+					ret = dev_pm_genpd_set_performance_state(g_nsp_pd, 416);
+					if (ret)
+						pm_runtime_put_sync(g_nsp_pd);
+				}
+				if (ret < 0) {
+					pr_warn("open_cdsp: NSP boost failed (%d), keeping base PLL\n", ret);
+					dev_pm_domain_detach(g_nsp_pd, true);
+					g_nsp_pd = NULL;
+					platform_device_unregister(g_nsp_pdev);
+					g_nsp_pdev = NULL;
+				} else {
+					pr_info("open_cdsp: nsp rail boosted to TURBO_L1 (416)\n");
+				}
 			}
 		} else if (g_nsp_pdev) {
 			platform_device_put(g_nsp_pdev);
@@ -142,6 +156,13 @@ static void refresh_bank(struct device *dev)
 		iommu_flush_iotlb_all(domain);
 }
 
+/* Read-only pins are private to the checked graph weight operand. */
+static struct open_cdsp_buf *regular_buffer(struct open_cdsp_ctx *ctx, u32 id)
+{
+	struct open_cdsp_buf *b = idr_find(&ctx->bufs, id);
+	return b && !b->weights_only ? b : NULL;
+}
+
 static void open_cdsp_free_buf(struct open_cdsp_buf *buf)
 {
 	if (!buf)
@@ -164,9 +185,9 @@ static void open_cdsp_free_buf(struct open_cdsp_buf *buf)
 		return;
 	}
 	dma_unmap_sgtable(buf->dma_dev ? buf->dma_dev : g_cdsp_dev,
-			  &buf->sgt, DMA_BIDIRECTIONAL, 0);
+			  &buf->sgt, buf->weights_only ? DMA_TO_DEVICE : DMA_BIDIRECTIONAL, 0);
 	sg_free_table(&buf->sgt);
-	unpin_user_pages_dirty_lock(buf->pages, buf->nr_pages, true);
+	unpin_user_pages_dirty_lock(buf->pages, buf->nr_pages, !buf->weights_only);
 	kvfree(buf->pages);
 	kfree(buf);
 }
@@ -282,8 +303,70 @@ static atomic64_t stat_busy_ns = ATOMIC64_INIT(0);
 static atomic64_t stat_bytes   = ATOMIC64_INIT(0);
 static atomic64_t stat_jobs    = ATOMIC64_INIT(0);
 static atomic64_t stat_cycles  = ATOMIC64_INIT(0);
+static atomic64_t stat_map_bytes = ATOMIC64_INIT(0);
+static atomic64_t stat_map_2m    = ATOMIC64_INIT(0);
+static atomic64_t stat_map_thp   = ATOMIC64_INIT(0);
+static atomic64_t stat_map_nents = ATOMIC64_INIT(0);
+static atomic64_t stat_map_calls = ATOMIC64_INIT(0);
+
+static u64 contiguous_2m_bytes(struct page **pages, unsigned long nr_pages)
+{
+	const unsigned long chunk = (2u << 20) >> PAGE_SHIFT;
+	u64 total = 0;
+	unsigned long i = 0;
+
+	while (i + chunk <= nr_pages) {
+		unsigned long pfn = page_to_pfn(pages[i]);
+		unsigned long j = 1;
+
+		if (pfn & (chunk - 1)) {
+			i++;
+			continue;
+		}
+		while (j < chunk && page_to_pfn(pages[i + j]) == pfn + j)
+			j++;
+		if (j == chunk) {
+			total += 2u << 20;
+			i += chunk;
+		} else {
+			i++;
+		}
+	}
+	return total;
+}
+
+static u64 transparent_huge_bytes(struct page **pages, unsigned long nr_pages)
+{
+	const unsigned long chunk = (2u << 20) >> PAGE_SHIFT;
+	u64 total = 0;
+	unsigned long i;
+
+	for (i = 0; i + chunk <= nr_pages; i += chunk) {
+		struct folio *folio = page_folio(pages[i]);
+
+		if (folio_test_large(folio) && folio_order(folio) >= 9)
+			total += 2u << 20;
+	}
+	return total;
+}
+
 static u64 active_pa = CDSP_ARENA_PA;
 static void __iomem *mailbox;
+static bool mailbox_fault;
+
+/* An unacknowledged op may still DMA. Never recycle the mailbox or DMA
+ * mappings until platform quiescence. This driver has no reset handshake.
+ */
+static int quarantine_mailbox(u32 op, u32 target, int ret)
+{
+	if (!mailbox_fault) {
+		WRITE_ONCE(mailbox_fault, true);
+		__module_get(THIS_MODULE);
+		pr_err("open_cdsp: mailbox quarantined (op=%u seq=%u err=%d); normal reboot required\n",
+		       op, target, ret);
+	}
+	return ret;
+}
 
 static int cdsp_wait_ack(u32 op, u32 target)
 {
@@ -304,7 +387,7 @@ static int cdsp_wait_ack(u32 op, u32 target)
 			if (readl(mailbox + 0x34) == target)
 				return 0;
 			if (ktime_after(ktime_get(), deadline))
-				return -ETIMEDOUT;
+				return quarantine_mailbox(op, target, -ETIMEDOUT);
 			usleep_range(200, 400);
 		}
 	}
@@ -326,7 +409,7 @@ static int cdsp_wait_ack(u32 op, u32 target)
 			}
 			if (ktime_after(ktime_get(), sleep_us ? spin_until : deadline)) {
 				if (!sleep_us)
-					return -ETIMEDOUT;
+					return quarantine_mailbox(op, target, -ETIMEDOUT);
 				break;
 			}
 		}
@@ -337,15 +420,18 @@ static int cdsp_wait_ack(u32 op, u32 target)
 		if (readl(mailbox + 0x34) == target)
 			return 0;
 		if (ktime_after(ktime_get(), deadline))
-			return -ETIMEDOUT;
+			return quarantine_mailbox(op, target, -ETIMEDOUT);
 		usleep_range(sleep_us, sleep_us * 2);
 	}
 }
 
 static int cdsp_cmd_start(u32 op, u32 a, u32 b, u32 c, u32 *target)
 {
-	u32 seq = readl(mailbox + 0x30);
+	u32 seq;
 
+	if (mailbox_fault)
+		return -EIO;
+	seq = readl(mailbox + 0x30);
 	if (readl(mailbox + 0x34) != seq)
 		return -EBUSY;
 	writel_relaxed(op, mailbox + 0x38);
@@ -357,12 +443,18 @@ static int cdsp_cmd_start(u32 op, u32 a, u32 b, u32 c, u32 *target)
 	return 0;
 }
 
-static void cdsp_drain_inflight(void)
+static int cdsp_drain_inflight(void)
 {
+	int ret;
+
+	if (mailbox_fault)
+		return -EIO;
 	if (!inflight_ctx)
-		return;
-	cdsp_wait_ack(inflight_op, inflight_target);
-	inflight_ctx = NULL;
+		return 0;
+	ret = cdsp_wait_ack(inflight_op, inflight_target);
+	if (!ret)
+		inflight_ctx = NULL;
+	return ret;
 }
 
 static int cdsp_cmd(u32 op, u32 a, u32 b, u32 c, u32 *result)
@@ -431,7 +523,7 @@ static int cdsp_hmx_enable(void)
 static int cdsp_weights(struct open_cdsp_ctx *ctx, u32 handle, u32 offset,
 			u64 bytes, u32 *va, u32 *used)
 {
-	struct open_cdsp_buf *buf = idr_find(&ctx->bufs, handle);
+	struct open_cdsp_buf *buf = regular_buffer(ctx, handle);
 	u64 addr, base;
 	u32 count, i, res, start;
 	int ret;
@@ -603,7 +695,7 @@ static int cdsp_prepare(struct open_cdsp_ctx *ctx, struct open_cdsp_matmul *r,
 			return -ERANGE;
 		va = CDSP_ARENA_PA + r->weight_offset;
 	} else if (op == 33) {
-		struct open_cdsp_buf *buf = idr_find(&ctx->bufs, r->weight_handle);
+		struct open_cdsp_buf *buf = regular_buffer(ctx, r->weight_handle);
 		u64 addr, base;
 		u32 count;
 
@@ -733,6 +825,8 @@ static int update_votes(void)
 	u32 avg = 0, peak = 0;
 	int i, ret;
 
+	if (mailbox_fault)
+		return -EIO;
 	list_for_each_entry(c, &sessions, node) {
 		avg = max(avg, c->bw.avg_kbps);
 		peak = max(peak, c->bw.peak_kbps);
@@ -747,7 +841,10 @@ static int update_votes(void)
 	    readl(mailbox + 0x68) == 0x484d5831U) {
 		u32 res = 0;
 
-		if (!cdsp_cmd(16, 0x17, 0, 0, &res))
+		ret = cdsp_cmd(16, 0x17, 0, 0, &res);
+		if (mailbox_fault)
+			return ret;
+		if (!ret)
 			cur_pll_l = 0x17;
 	}
 	open_cdsp_set_nsp_boost(peak != 0);
@@ -779,7 +876,9 @@ static int begin_job(struct open_cdsp_ctx *ctx, u32 fw, bool *resume)
 		mutex_unlock(&session_lock);
 		return -EBUSY;
 	}
-	cdsp_drain_inflight();
+	ret = cdsp_drain_inflight();
+	if (ret)
+		goto failed;
 	if (owner != ctx) {
 		if (active_pa != ctx->arena_pa) {
 			ret = switch_arena(ctx->arena_pa, owner && owner->render_ready);
@@ -795,7 +894,10 @@ static int begin_job(struct open_cdsp_ctx *ctx, u32 fw, bool *resume)
 		owner = ctx;
 	}
 	{
-		u32 target = READ_ONCE(q6_pll_l);
+		/* SET_BW acquires the NSP performance vote. Never raise the
+		 * PLL on an unboosted rail, even for the first graph job.
+		 */
+		u32 target = g_nsp_pd ? READ_ONCE(q6_pll_l) : 0;
 
 		if (readl(mailbox + 0x30) == 0 || readl(mailbox + 0x68) != 0x484d5831U) {
 			hmx_ready = false;
@@ -804,6 +906,10 @@ static int begin_job(struct open_cdsp_ctx *ctx, u32 fw, bool *resume)
 		if (!hmx_ready && fw >= 15) {
 			if (!cdsp_hmx_enable())
 				hmx_ready = true;
+		}
+		if (mailbox_fault) {
+			ret = -EIO;
+			goto failed;
 		}
 		if (target >= 0x17 && target <= 0x49 && target != cur_pll_l) {
 			u32 res = 0;
@@ -814,14 +920,21 @@ static int begin_job(struct open_cdsp_ctx *ctx, u32 fw, bool *resume)
 					target, (target * 192) / 10, (target * 192) % 10, res);
 			}
 		}
+		if (mailbox_fault) {
+			ret = -EIO;
+			goto failed;
+		}
 		writel(0x484d5831U, mailbox + 0x68);
 	}
 	return 0;
+failed:
+	mutex_unlock(&session_lock);
+	return ret;
 }
 
 static bool supports_multi(u32 fw)
 {
-	return fw >= 10 && fw <= 16;
+	return fw >= 10 && fw <= 24;
 }
 
 static int open_cdsp_open(struct inode *inode, struct file *filp)
@@ -834,6 +947,12 @@ static int open_cdsp_open(struct inode *inode, struct file *filp)
 	mutex_init(&ctx->lock);
 	idr_init(&ctx->bufs);
 	mutex_lock(&session_lock);
+	if (mailbox_fault) {
+		mutex_unlock(&session_lock);
+		idr_destroy(&ctx->bufs);
+		kfree(ctx);
+		return -EIO;
+	}
 	if (READ_ONCE(draining) || raw_owner || (owner && !supports_multi(readl(mailbox + 4)))) {
 		mutex_unlock(&session_lock);
 		kfree(ctx);
@@ -850,20 +969,36 @@ static int open_cdsp_release(struct inode *inode, struct file *filp)
 {
 	struct open_cdsp_ctx *ctx = filp->private_data;
 	struct open_cdsp_buf *buf;
-	int id;
+	int id, ret;
 
 	mutex_lock(&ctx->lock);
 	mutex_lock(&session_lock);
-	cdsp_drain_inflight();
+	if (cdsp_drain_inflight())
+		goto preserve;
 	/* Flush dirty Hexagon L2 lines (e.g. scr_va / KV-cache) BEFORE unmapping SMMU IOVAs! */
-	if (!idr_is_empty(&ctx->bufs) && !raw_owner && readl(mailbox) == 0x43445350) {
+	if (!idr_is_empty(&ctx->bufs) && !raw_owner) {
 		u32 inv_res = 0;
 
-		cdsp_cmd(19, 0, 0, 0, &inv_res);
+		if (readl(mailbox) != 0x43445350) {
+			quarantine_mailbox(19, 0, -ENODEV);
+			goto preserve;
+		}
+
+		ret = cdsp_cmd(19, 0, 0, 0, &inv_res);
+		/* CMD_DCACHE_INV reports success as result[0] == 1. */
+		if (ret || inv_res != 1) {
+			quarantine_mailbox(19, readl(mailbox + 0x30), ret ?: -EIO);
+			goto preserve;
+		}
 	}
 	if (owner == ctx) {
-		if (active_pa != CDSP_ARENA_PA && switch_arena(CDSP_ARENA_PA, false))
-			pr_err("open_cdsp: failed to restore arena mapping\n");
+		if (active_pa != CDSP_ARENA_PA) {
+			ret = switch_arena(CDSP_ARENA_PA, false);
+			if (ret) {
+				quarantine_mailbox(31, readl(mailbox + 0x30), ret);
+				goto preserve;
+			}
+		}
 		owner = NULL;
 	}
 	if (direct == ctx)
@@ -896,6 +1031,11 @@ static int open_cdsp_release(struct inode *inode, struct file *filp)
 	mutex_unlock(&ctx->lock);
 	kfree(ctx);
 	return 0;
+preserve:
+	/* Keep ctx on the session list: DMA refs, votes, arena and SMMU banks stay pinned. */
+	mutex_unlock(&session_lock);
+	mutex_unlock(&ctx->lock);
+	return 0;
 }
 
 /* The first client retains the original carveout. Additional clients use
@@ -906,6 +1046,10 @@ static int map_arena(struct open_cdsp_ctx *ctx, struct vm_area_struct *vma, unsi
 	int ret = 0;
 
 	mutex_lock(&session_lock);
+	if (mailbox_fault) {
+		ret = -EIO;
+		goto done;
+	}
 	if (!ctx->mapped && !direct) {
 		void __iomem *area = ioremap_wc(CDSP_ARENA_PA, CDSP_ARENA_SIZE);
 
@@ -970,6 +1114,10 @@ static int open_cdsp_mmap(struct file *filp, struct vm_area_struct *vma)
 
 	if (off == OPEN_CDSP_MMAP_MBOX_OFF && len <= CDSP_MBOX_SIZE) {
 		mutex_lock(&session_lock);
+		if (mailbox_fault) {
+			mutex_unlock(&session_lock);
+			return -EIO;
+		}
 		if (owner || clients != 1 || ctx->arena_cpu || active_pa != CDSP_ARENA_PA) {
 			mutex_unlock(&session_lock);
 			return -EBUSY;
@@ -985,7 +1133,7 @@ static int open_cdsp_mmap(struct file *filp, struct vm_area_struct *vma)
 		struct open_cdsp_buf *buf;
 
 		mutex_lock(&ctx->lock);
-		buf = idr_find(&ctx->bufs, handle);
+		buf = regular_buffer(ctx, handle);
 		if (!buf || !buf->is_phys || len > buf->size) {
 			mutex_unlock(&ctx->lock);
 			return -EINVAL;
@@ -1001,10 +1149,41 @@ static int open_cdsp_mmap(struct file *filp, struct vm_area_struct *vma)
 			       len, vma->vm_page_prot);
 }
 
+/* Firmware 19 takes a list of weight addresses when every node uses
+ * the same Q8 input and contiguous, non-aliasing FP32 output slots.
+ * Buffer lookup and range checks still run in the normal graph path.
+ */
+static bool q40_contiguous_graph(const struct open_cdsp_graph *g)
+{
+	const struct open_cdsp_nn_op *first = &g->nodes[0].u.nn;
+	u32 x = first->bufs[1].offset, y = first->bufs[2].offset;
+	u32 i;
+
+	if ((first->aux0 != 1 && first->aux0 != 2) ||
+	    (first->aux0 == 2 && (g->count & 1)) ||
+	    g->count > 16 || ((x | y) & 127) ||
+	    (u64)x + 2304 > CDSP_ARENA_SIZE ||
+	    (u64)y + g->count * 2048 > CDSP_ARENA_SIZE ||
+	    (x + 2304 > y && y + g->count * 2048 > x))
+		return false;
+	for (i = 0; i < g->count; i++) {
+		const struct open_cdsp_nn_op *op = &g->nodes[i].u.nn;
+
+		if (g->nodes[i].kind != OPEN_CDSP_GRAPH_NODE_NN ||
+		    op->op != OPEN_CDSP_NN_Q40_DIRECT || op->aux0 != first->aux0 ||
+		    (first->aux0 == 2 && op->fparam0 != first->fparam0) ||
+		    op->bufs[1].offset != x || op->bufs[2].offset != y + i * 2048)
+			return false;
+	}
+	return true;
+}
+
 static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	struct open_cdsp_ctx *ctx = filp->private_data;
 
+	if (READ_ONCE(mailbox_fault))
+		return -EIO;
 	switch (cmd) {
 	case OPEN_CDSP_IOC_GET_CAPS: {
 		struct open_cdsp_caps caps = {
@@ -1016,33 +1195,47 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 
 		if (readl(mailbox) != 0x43445350)
 			return -ENODEV;
-		if (caps.firmware >= 6 && caps.firmware <= 16)
+		if (caps.firmware >= 6 && caps.firmware <= 24)
 			caps.features = OPEN_CDSP_FEATURE_SHORT_K | OPEN_CDSP_FEATURE_AFFINE |
 					OPEN_CDSP_FEATURE_QUEUE;
-		if (caps.firmware >= 7 && caps.firmware <= 16)
+		if (caps.firmware >= 7 && caps.firmware <= 24)
 			caps.features |= OPEN_CDSP_FEATURE_RENDER;
-		if (caps.firmware >= 8 && caps.firmware <= 16)
+		if (caps.firmware >= 8 && caps.firmware <= 24)
 			caps.features |= OPEN_CDSP_FEATURE_HIDPI;
-		if (caps.firmware >= 9 && caps.firmware <= 16)
+		if (caps.firmware >= 9 && caps.firmware <= 24)
 			caps.features |= OPEN_CDSP_FEATURE_GROUP16;
-		if (caps.firmware >= 11 && caps.firmware <= 16)
+		if (caps.firmware >= 11 && caps.firmware <= 24)
 			caps.features |= OPEN_CDSP_FEATURE_Q8_AFFINE;
-		if (caps.firmware >= 12 && caps.firmware <= 16)
+		if (caps.firmware >= 12 && caps.firmware <= 24)
 			caps.features |= OPEN_CDSP_FEATURE_GROUP16_AFFINE;
-		if (caps.firmware >= 13 && caps.firmware <= 16)
+		if (caps.firmware >= 13 && caps.firmware <= 24)
 			caps.features |= OPEN_CDSP_FEATURE_SHARED_PLANE;
-		if (caps.firmware >= 14 && caps.firmware <= 16)
+		if (caps.firmware >= 14 && caps.firmware <= 24)
 			caps.features |= OPEN_CDSP_FEATURE_HMX_DECODE;
-		if (caps.firmware >= 15 && caps.firmware <= 16)
+		if (caps.firmware >= 15 && caps.firmware <= 24)
 			caps.features |= OPEN_CDSP_FEATURE_PIPELINE;
 		if (supports_multi(caps.firmware))
 			caps.features |= OPEN_CDSP_FEATURE_MULTI;
 		caps.features |= OPEN_CDSP_FEATURE_DMABUF | OPEN_CDSP_FEATURE_NPUSR |
-				 OPEN_CDSP_FEATURE_NN_OPS;
-		if (caps.firmware >= 4 && caps.firmware <= 16)
+				 OPEN_CDSP_FEATURE_NN_OPS | OPEN_CDSP_FEATURE_MAILBOX_QUARANTINE;
+		if (caps.firmware >= 4 && caps.firmware <= 24)
 			caps.formats = caps.firmware >= 16 ? GENMASK(7, 0) :
 				caps.firmware == 15 ? GENMASK(6, 0) :
 				caps.firmware >= 8 ? GENMASK(5, 0) : GENMASK(3, 0);
+		if (caps.firmware >= 18 && caps.firmware <= 24)
+			caps.features |= OPEN_CDSP_FEATURE_Q40_TILES;
+		if (caps.firmware >= 23 && caps.firmware <= 24)
+			caps.features |= OPEN_CDSP_FEATURE_DENSE_PROBE | OPEN_CDSP_FEATURE_Q6_PACKED | OPEN_CDSP_FEATURE_DENSE_WIDE | OPEN_CDSP_FEATURE_HC_FUSED;
+		if (caps.firmware >= 24)
+			caps.features |= OPEN_CDSP_FEATURE_FSR_LITE;
+		if (caps.firmware >= 22 && caps.firmware <= 24)
+			caps.features |= OPEN_CDSP_FEATURE_DENSE_K;
+		if (caps.firmware >= 21 && caps.firmware <= 24)
+			caps.features |= OPEN_CDSP_FEATURE_MOE;
+		if (caps.firmware >= 20 && caps.firmware <= 24)
+			caps.features |= OPEN_CDSP_FEATURE_Q40_SWIGLU;
+		if (caps.firmware >= 17 && caps.firmware <= 24)
+			caps.features |= OPEN_CDSP_FEATURE_Q40_DIRECT;
 		if (legacy_caps) {
 			caps.features = 0;
 			caps.formats = GENMASK(3, 0);
@@ -1060,7 +1253,7 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 		u32 used = 0, fw = readl(mailbox + 4);
 		int ret;
 
-		if (readl(mailbox) != 0x43445350 || (fw < 4 || fw > 16))
+		if (readl(mailbox) != 0x43445350 || (fw < 4 || fw > 24))
 			return -ENODEV;
 		if (cmd == OPEN_CDSP_IOC_RENDER) {
 			struct open_cdsp_render draw;
@@ -1141,10 +1334,12 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 				return PTR_ERR(q);
 			mutex_lock(&ctx->lock);
 			mutex_lock(&session_lock);
-			if (inflight_ctx == ctx && inflight_op == 28) {
+			if (mailbox_fault) {
+				ret = -EIO;
+			} else if (inflight_ctx == ctx && inflight_op == 28) {
 				ret = cdsp_wait_ack(inflight_op, inflight_target);
-				inflight_ctx = NULL;
 				if (!ret) {
+					inflight_ctx = NULL;
 					completed = readl(mailbox + 0x48);
 					if (completed > OPEN_CDSP_QUEUE_MAX)
 						completed = OPEN_CDSP_QUEUE_MAX;
@@ -1172,10 +1367,12 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 				return -EFAULT;
 			mutex_lock(&ctx->lock);
 			mutex_lock(&session_lock);
-			if (inflight_ctx == ctx) {
+			if (mailbox_fault) {
+				ret = -EIO;
+			} else if (inflight_ctx == ctx) {
 				ret = cdsp_wait_ack(inflight_op, inflight_target);
-				inflight_ctx = NULL;
 				if (!ret) {
+					inflight_ctx = NULL;
 					req.result[0] = readl(mailbox + 0x48);
 					req.result[1] = readl(mailbox + 0x4c);
 					req.cycles = readl(mailbox + 0x50);
@@ -1222,6 +1419,7 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 		mutex_unlock(&session_lock);
 		return ret;
 	}
+	case OPEN_CDSP_IOC_MAP_WEIGHTS:
 	case OPEN_CDSP_IOC_MAP_USER: {
 		struct open_cdsp_map_req req;
 		struct open_cdsp_buf *buf;
@@ -1237,6 +1435,12 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 		if (!buf)
 			return -ENOMEM;
 
+		buf->weights_only = cmd == OPEN_CDSP_IOC_MAP_WEIGHTS;
+		if (buf->weights_only && (req.size > (256ULL << 20) || req.flags ||
+								  req.user_addr + req.size < req.user_addr)) {
+			kfree(buf);
+			return -EINVAL;
+		}
 		buf->nr_pages = req.size >> PAGE_SHIFT;
 		buf->size = req.size;
 		buf->pages = kvmalloc_array(buf->nr_pages, sizeof(struct page *), GFP_KERNEL);
@@ -1246,13 +1450,19 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 		}
 
 		pinned = pin_user_pages_fast(req.user_addr, buf->nr_pages,
-					     FOLL_WRITE | FOLL_LONGTERM, buf->pages);
+					     (buf->weights_only ? 0 : FOLL_WRITE) | FOLL_LONGTERM, buf->pages);
 		if (pinned != buf->nr_pages) {
 			if (pinned > 0)
 				unpin_user_pages(buf->pages, pinned);
 			kvfree(buf->pages);
 			kfree(buf);
 			return pinned < 0 ? pinned : -EFAULT;
+		}
+		if (buf->weights_only) {
+			atomic64_add(req.size, &stat_map_bytes);
+			atomic64_add(contiguous_2m_bytes(buf->pages, buf->nr_pages), &stat_map_2m);
+			atomic64_add(transparent_huge_bytes(buf->pages, buf->nr_pages), &stat_map_thp);
+			atomic64_inc(&stat_map_calls);
 		}
 
 		ret = sg_alloc_table_from_pages(&buf->sgt, buf->pages, buf->nr_pages,
@@ -1282,7 +1492,7 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 		buf->cb_idx = cb_idx;
 		buf->dma_dev = dma_dev;
 
-		ret = dma_map_sgtable(dma_dev, &buf->sgt, DMA_BIDIRECTIONAL, 0);
+		ret = dma_map_sgtable(dma_dev, &buf->sgt, buf->weights_only ? DMA_TO_DEVICE : DMA_BIDIRECTIONAL, 0);
 		if (ret) {
 			mutex_lock(&session_lock);
 			banks.cb_mapped[cb_idx] -= req.size;
@@ -1295,6 +1505,8 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 		}
 
 		/* SMMU maps the entire sg_table into one contiguous IOVA range. */
+		if (buf->weights_only)
+			atomic64_add(buf->sgt.nents, &stat_map_nents);
 		if (buf->sgt.nents != 1) {
 			dev_warn(dma_dev, "open_cdsp: non-contiguous DMA mapping (nents=%u)\n",
 				 buf->sgt.nents);
@@ -1337,12 +1549,18 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 		if (copy_from_user(&handle, (void __user *)arg, sizeof(handle)))
 			return -EFAULT;
 		mutex_lock(&ctx->lock);
-		buf = idr_remove(&ctx->bufs, handle);
-		if (buf && !buf->is_phys) {
-			mutex_lock(&session_lock);
-			banks.cb_mapped[buf->cb_idx] -= buf->size;
+		mutex_lock(&session_lock);
+		if (mailbox_fault || inflight_ctx == ctx) {
+			int err = mailbox_fault ? -EIO : -EBUSY;
+
 			mutex_unlock(&session_lock);
+			mutex_unlock(&ctx->lock);
+			return err;
 		}
+		buf = idr_remove(&ctx->bufs, handle);
+		if (buf && !buf->is_phys)
+			banks.cb_mapped[buf->cb_idx] -= buf->size;
+		mutex_unlock(&session_lock);
 		mutex_unlock(&ctx->lock);
 		if (!buf)
 			return -ENOENT;
@@ -1356,7 +1574,7 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 		if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
 			return -EFAULT;
 		mutex_lock(&ctx->lock);
-		buf = idr_find(&ctx->bufs, req.handle);
+		buf = regular_buffer(ctx, req.handle);
 		if (buf) {
 			struct device *d = buf->dma_dev ? buf->dma_dev : g_cdsp_dev;
 			struct sg_table *sgt = buf->is_dmabuf ? buf->dmabuf_sgt : &buf->sgt;
@@ -1480,9 +1698,9 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 			return -EINVAL;
 		}
 		mutex_lock(&ctx->lock);
-		b_in = idr_find(&ctx->bufs, req->input_handle);
-		b_w = idr_find(&ctx->bufs, req->weights_handle);
-		b_out = idr_find(&ctx->bufs, req->output_handle);
+		b_in = regular_buffer(ctx, req->input_handle);
+		b_w = regular_buffer(ctx, req->weights_handle);
+		b_out = regular_buffer(ctx, req->output_handle);
 		if (!b_in || !b_w || !b_out || b_in->is_phys || b_w->is_phys || b_out->is_phys ||
 		    req->input_len > b_in->size || req->weights_len > b_w->size ||
 		    req->output_len > b_out->size ||
@@ -1552,10 +1770,10 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 		if (IS_ERR(req))
 			return PTR_ERR(req);
 		mutex_lock(&ctx->lock);
-		b_in = idr_find(&ctx->bufs, req->input_handle);
-		b_w = idr_find(&ctx->bufs, req->weights_handle);
-		b_out = idr_find(&ctx->bufs, req->output_handle);
-		b_scr = idr_find(&ctx->bufs, req->scratch_handle);
+		b_in = regular_buffer(ctx, req->input_handle);
+		b_w = regular_buffer(ctx, req->weights_handle);
+		b_out = regular_buffer(ctx, req->output_handle);
+		b_scr = regular_buffer(ctx, req->scratch_handle);
 		if (!b_in || !b_w || !b_out || !b_scr ||
 		    b_in->is_phys || b_w->is_phys || b_out->is_phys || b_scr->is_phys ||
 		    req->input_len > b_in->size || req->weights_len > b_w->size ||
@@ -1613,6 +1831,78 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 		kfree(req);
 		return ret;
 	}
+	case OPEN_CDSP_IOC_FSR: {
+		struct open_cdsp_fsr_req *req;
+		struct open_cdsp_buf *b_in, *b_w, *b_out, *b_scr;
+		u64 pa_in, pa_w, pa_out, pa_scr, t0;
+		u32 fw = readl(mailbox + 4), res = 0;
+		int ret, i;
+
+		if (readl(mailbox) != 0x43445350 || fw < 24)
+			return -EOPNOTSUPP;
+		req = memdup_user((void __user *)arg, sizeof(*req));
+		if (IS_ERR(req))
+			return PTR_ERR(req);
+		mutex_lock(&ctx->lock);
+		b_in = regular_buffer(ctx, req->input_handle);
+		b_w = regular_buffer(ctx, req->weights_handle);
+		b_out = regular_buffer(ctx, req->output_handle);
+		b_scr = regular_buffer(ctx, req->scratch_handle);
+		if (!b_in || !b_w || !b_out || !b_scr ||
+		    b_in->is_phys || b_w->is_phys || b_out->is_phys || b_scr->is_phys ||
+		    req->input_len > b_in->size || req->weights_len > b_w->size ||
+		    req->output_len > b_out->size || req->scratch_len > b_scr->size ||
+		    (b_in->is_dmabuf ? b_in->dmabuf_sgt->nents : b_in->sgt.nents) != 1 ||
+		    (b_w->is_dmabuf ? b_w->dmabuf_sgt->nents : b_w->sgt.nents) != 1 ||
+		    (b_out->is_dmabuf ? b_out->dmabuf_sgt->nents : b_out->sgt.nents) != 1 ||
+		    (b_scr->is_dmabuf ? b_scr->dmabuf_sgt->nents : b_scr->sgt.nents) != 1) {
+			mutex_unlock(&ctx->lock);
+			kfree(req);
+			return -EINVAL;
+		}
+		pa_in = (g_cb_sids[b_in->cb_idx] << 32) | (u64)b_in->iova;
+		pa_w = (g_cb_sids[b_w->cb_idx] << 32) | (u64)b_w->iova;
+		pa_out = (g_cb_sids[b_out->cb_idx] << 32) | (u64)b_out->iova;
+		pa_scr = (g_cb_sids[b_scr->cb_idx] << 32) | (u64)b_scr->iova;
+		ret = begin_job(ctx, fw, NULL);
+		if (!ret) {
+			void __iomem *m = mailbox + 0x100;
+
+			memset(ctx->windows, 0, sizeof(ctx->windows));
+			writel_relaxed(lower_32_bits(pa_in), m + 0);
+			writel_relaxed(upper_32_bits(pa_in), m + 4);
+			writel_relaxed(req->input_len, m + 8);
+			writel_relaxed(lower_32_bits(pa_w), m + 12);
+			writel_relaxed(upper_32_bits(pa_w), m + 16);
+			writel_relaxed(req->weights_len, m + 20);
+			writel_relaxed(lower_32_bits(pa_out), m + 24);
+			writel_relaxed(upper_32_bits(pa_out), m + 28);
+			writel_relaxed(req->output_len, m + 32);
+			writel_relaxed(lower_32_bits(pa_scr), m + 36);
+			writel_relaxed(upper_32_bits(pa_scr), m + 40);
+			writel_relaxed(req->scratch_len, m + 44);
+			writel_relaxed(req->flags, m + 48);
+			t0 = ktime_get_ns();
+			ret = cdsp_cmd(40, 0, 0, 0, &res);
+			if (!ret) {
+				atomic64_add(ktime_get_ns() - t0, &stat_busy_ns);
+				atomic64_add((u64)req->input_len + req->weights_len + req->output_len, &stat_bytes);
+				atomic64_inc(&stat_jobs);
+				atomic64_add(readl(mailbox + 0x50), &stat_cycles);
+				req->usecs = readq(mailbox + 0x500);
+				for (i = 0; i < 8; i++)
+					req->phases[i] = readq(mailbox + 0x508 + i * 8);
+				if (res)
+					ret = -EIO;
+			}
+			mutex_unlock(&session_lock);
+		}
+		mutex_unlock(&ctx->lock);
+		if (!ret && copy_to_user((void __user *)arg, req, sizeof(*req)))
+			ret = -EFAULT;
+		kfree(req);
+		return ret;
+	}
 	case OPEN_CDSP_IOC_NN_OP: {
 		struct open_cdsp_nn_op req;
 		u32 fw = readl(mailbox + 4), res = 0;
@@ -1624,7 +1914,7 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 			return -EOPNOTSUPP;
 		if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
 			return -EFAULT;
-		if (req.op > OPEN_CDSP_NN_DEQUANT_SWIGLU || !req.n)
+		if (req.op > OPEN_CDSP_NN_PAINT || !req.n)
 			return -EINVAL;
 		mutex_lock(&ctx->lock);
 		for (i = 0; i < 6; i++) {
@@ -1641,7 +1931,7 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 				b_hi[i] = 0xFFFFFFFFU; /* sentinel: arena VA */
 				b_len[i] = len;
 			} else {
-				struct open_cdsp_buf *b = idr_find(&ctx->bufs, req.bufs[i].handle);
+				struct open_cdsp_buf *b = regular_buffer(ctx, req.bufs[i].handle);
 				u64 pa;
 
 				if (!b || b->is_phys || (u64)req.bufs[i].offset + len > b->size ||
@@ -1690,8 +1980,64 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 			ret = -EFAULT;
 		return ret;
 	}
+	case OPEN_CDSP_IOC_MOE: {
+		static const u32 sizes[] = {144 << 20, 144 << 20, 148 << 20, 8 << 20};
+		struct open_cdsp_moe m;
+		u32 result = 0, fw = readl(mailbox + 4);
+		u64 start;
+		int i, ret;
+
+		if ((fw < 21 || fw > 24) || readl(mailbox) != 0x43445350)
+			return -EOPNOTSUPP;
+		if (copy_from_user(&m, (void __user *)arg, sizeof(m)))
+			return -EFAULT;
+		if (m.shared_q6 > 1 || ((m.input | m.output) & 127) ||
+		    m.input > CDSP_ARENA_SIZE - 8192 || m.output > CDSP_ARENA_SIZE - 8192)
+			return -EINVAL;
+		mutex_lock(&ctx->lock);
+		ret = begin_job(ctx, fw, NULL);
+		if (!ret) {
+			for (i = 0; i < 4; i++) {
+				struct open_cdsp_buf *b = idr_find(&ctx->bufs, m.weights[i]);
+				u64 addr;
+
+				if (!b || !b->weights_only || b->is_phys || b->is_dmabuf ||
+				    b->size != sizes[i] || b->sgt.nents != 1) {
+					ret = -EINVAL;
+					break;
+				}
+				addr = (g_cb_sids[b->cb_idx] << 32) | (u64)b->iova;
+				writel_relaxed(lower_32_bits(addr), mailbox + 0x800 + i*8);
+				writel_relaxed(upper_32_bits(addr), mailbox + 0x804 + i*8);
+			}
+			if (!ret) {
+				writel_relaxed(m.limit, mailbox + 0x820);
+				start = ktime_get_ns();
+				ret = cdsp_cmd(39, CDSP_ARENA_PA + m.input, CDSP_ARENA_PA + m.output,
+					       m.shared_q6, &result);
+				if (!ret && result != 8)
+					ret = -EIO;
+				if (!ret) {
+					m.cycles = readl(mailbox + 0x50);
+					for (i = 0; i < 8; ++i)
+						m.experts[i] = readl(mailbox + 0x840 + i*4);
+					atomic64_add(ktime_get_ns()-start, &stat_busy_ns);
+					atomic64_inc(&stat_jobs);
+					atomic64_add(m.cycles, &stat_cycles);
+					atomic64_add(8ULL*(2*589824+606208) + 2*606208 +
+						     2097152 + 8192 + (m.shared_q6 ? 1310720 : 606208), &stat_bytes);
+				}
+			}
+			mutex_unlock(&session_lock);
+		}
+		mutex_unlock(&ctx->lock);
+		if (!ret && copy_to_user((void __user *)arg, &m, sizeof(m)))
+			ret = -EFAULT;
+		return ret;
+	}
 	case OPEN_CDSP_IOC_NN_GRAPH: {
 		struct open_cdsp_graph *g;
+		bool compact;
 		u32 fw = readl(mailbox + 4), completed = 0;
 		u64 t0, total_bytes = 0;
 		int ret = 0, i, j;
@@ -1705,6 +2051,7 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 			kfree(g);
 			return -EINVAL;
 		}
+		compact = (fw >= 19 && fw <= 24) && q40_contiguous_graph(g);
 		mutex_lock(&ctx->lock);
 		ret = begin_job(ctx, fw, NULL);
 		if (!ret) {
@@ -1716,19 +2063,73 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 				if (gn->kind == OPEN_CDSP_GRAPH_NODE_NN) {
 					struct open_cdsp_nn_op *op = &gn->u.nn;
 
-					if (op->op > OPEN_CDSP_NN_DEQUANT_SWIGLU || !op->n) {
+					bool direct = op->op == OPEN_CDSP_NN_Q40_DIRECT;
+					bool dense = op->op == OPEN_CDSP_NN_DENSE_K;
+					bool hc = op->op == OPEN_CDSP_NN_HC_FUSED;
+
+					if (hc) {
+						u32 di_vec = (op->aux0 & 1) ? 53 : 37;
+						u32 up_vec = (op->aux0 & 2) ? 53 : 37;
+
+						if (!(fw == 23 || fw == 24) || op->n != 8192 || op->count != 256 ||
+						    op->aux0 > 3 || op->aux2 ||
+						    (op->aux1 != 7 && op->aux1 != 10) ||
+						    !op->bufs[0].handle || op->bufs[0].offset % 128 ||
+						    op->bufs[0].len != 288u * 32u * di_vec * 4u ||
+						    !op->bufs[1].handle || op->bufs[1].offset % 128 ||
+						    op->bufs[1].len != 8192u * up_vec * 4u ||
+						    op->bufs[2].handle || op->bufs[2].len != 8192u * 4u ||
+						    op->bufs[3].handle || op->bufs[3].len != 8192u * 4u ||
+						    op->bufs[4].handle || op->bufs[4].len != 128u ||
+						    (op->bufs[2].offset | op->bufs[3].offset |
+						     op->bufs[4].offset) % 128 ||
+						    op->bufs[5].handle || op->bufs[5].len ||
+						    op->bufs[5].offset) {
+							ret = -EINVAL;
+							break;
+						}
+					}
+					if (dense) {
+						u32 vectors = op->aux0 == 16 ? 512 : op->aux0 & 8 ? 53 : op->aux0 & 1 ? 69 : 37;
+
+						if ((fw != 22 && fw != 23 && fw != 24) ||
+						    (fw == 22 && (op->count != 2048 || op->n % 512 || op->aux0 > 1)) ||
+						    op->aux0 > 16 || (op->aux0 & 9) == 8 ||
+						    (op->aux0 == 16 && (op->n != 128 || op->count != 2048)) ||
+						    !op->count || op->count > 8192 || op->count % 256 ||
+						    op->n > 16384 || op->n % 32 ||
+						    !op->bufs[0].handle || op->bufs[0].offset % 128 ||
+						    op->bufs[0].len != op->n * (op->count / 256) * vectors * 4 ||
+						    op->bufs[1].handle || op->bufs[1].len != op->count * 4 ||
+						    op->bufs[2].handle || op->bufs[2].len != op->n * 4 ||
+						    (op->bufs[1].offset | op->bufs[2].offset) % 128) {
+							ret = -EINVAL;
+							break;
+						}
+					}
+					if (direct && ((fw < 17 || fw > 24) || op->aux0 > (fw >= 20 && compact ? 2 : (fw >= 18)) ||
+						       op->n != 512 || op->count != 2048 ||
+								   !op->bufs[0].handle || op->bufs[0].len != 589824 ||
+								   op->bufs[1].handle || op->bufs[1].len != 2304 ||
+								   op->bufs[2].handle || op->bufs[2].len != 2048)) {
 						ret = -EINVAL;
 						break;
 					}
-					writel_relaxed(0, node + 0);
-					writel_relaxed(op->op, node + 4);
-					writel_relaxed(op->n, node + 8);
-					writel_relaxed(op->count, node + 12);
-					writel_relaxed(op->aux0, node + 16);
-					writel_relaxed(op->aux1, node + 20);
-					writel_relaxed(op->aux2, node + 24);
-					writel_relaxed(op->fparam0, node + 28);
-					writel_relaxed(op->fparam1, node + 32);
+					if (op->op > OPEN_CDSP_NN_HC_FUSED || !op->n) {
+						ret = -EINVAL;
+						break;
+					}
+					if (!compact) {
+						writel_relaxed(0, node + 0);
+						writel_relaxed(op->op, node + 4);
+						writel_relaxed(op->n, node + 8);
+						writel_relaxed(op->count, node + 12);
+						writel_relaxed(op->aux0, node + 16);
+						writel_relaxed(op->aux1, node + 20);
+						writel_relaxed(op->aux2, node + 24);
+						writel_relaxed(op->fparam0, node + 28);
+						writel_relaxed(op->fparam1, node + 32);
+					}
 					for (j = 0; j < 6; j++) {
 						u32 len = op->bufs[j].len;
 						u32 lo = 0, hi = 0;
@@ -1742,7 +2143,10 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 								lo = (u32)(CDSP_ARENA_PA + op->bufs[j].offset);
 								hi = 0xFFFFFFFFU;
 							} else {
-								struct open_cdsp_buf *b = idr_find(&ctx->bufs, op->bufs[j].handle);
+								struct open_cdsp_buf *b = ((direct || dense) && !j) ||
+									(hc && j < 2) ?
+									idr_find(&ctx->bufs, op->bufs[j].handle) :
+									regular_buffer(ctx, op->bufs[j].handle);
 								u64 pa;
 
 								if (!b || b->is_phys || (u64)op->bufs[j].offset + len > b->size ||
@@ -1755,15 +2159,26 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 								hi = upper_32_bits(pa);
 							}
 						}
+						if (compact) {
+							if (!j) {
+								writel_relaxed(lo, mailbox + 0x800 + i * 8);
+								writel_relaxed(hi, mailbox + 0x804 + i * 8);
+							}
+							continue;
+						}
 						writel_relaxed(lo, node + 36 + j * 12);
 						writel_relaxed(hi, node + 40 + j * 12);
 						writel_relaxed(len, node + 44 + j * 12);
 					}
 					if (ret)
 						break;
+					if (direct || dense)
+						total_bytes += op->bufs[0].len;
+					if (hc)
+						total_bytes += op->bufs[0].len + op->bufs[1].len;
 				} else if (gn->kind == OPEN_CDSP_GRAPH_NODE_Q4I8) {
 					struct open_cdsp_matmul *r = &gn->u.mm;
-					struct open_cdsp_buf *b = idr_find(&ctx->bufs, r->weight_handle);
+					struct open_cdsp_buf *b = regular_buffer(ctx, r->weight_handle);
 					bool group16 = r->flags & OPEN_CDSP_MATMUL_GROUP16;
 					bool q6_u8 = r->flags & OPEN_CDSP_MATMUL_Q6_U8;
 					u64 weights, addr, base;
@@ -1808,7 +2223,17 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 			}
 			if (!ret) {
 				t0 = ktime_get_ns();
-				ret = cdsp_cmd(37, g->count, 0, 0, &completed);
+				if (compact) {
+					const struct open_cdsp_nn_op *op = &g->nodes[0].u.nn;
+
+					if (op->aux0 == 2)
+						writel_relaxed(op->fparam0, mailbox + 0x880);
+					ret = cdsp_cmd(38, g->count | (op->aux0 == 2 ? 0x100 : 0),
+						       CDSP_ARENA_PA + op->bufs[1].offset,
+						       CDSP_ARENA_PA + op->bufs[2].offset, &completed);
+				} else {
+					ret = cdsp_cmd(37, g->count, 0, 0, &completed);
+				}
 				if (!ret) {
 					g->total_cycles = readl(mailbox + 0x50);
 					g->completed = completed;
@@ -1905,13 +2330,19 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr, cha
 		mem_bytes += banks.cb_mapped[i];
 	freq_mhz = cur_pll_l ? (cur_pll_l * 192U) / 10U : 960U;
 	i = sysfs_emit(buf,
-		"busy_ns=%lld bytes=%lld jobs=%lld cycles=%lld freq_mhz=%u hmx=%d clients=%u mem_mb=%llu\n",
+		"busy_ns=%lld bytes=%lld jobs=%lld cycles=%lld freq_mhz=%u hmx=%d clients=%u mem_mb=%llu mailbox_fault=%u "
+		"map_calls=%lld map_mb=%llu map_2m_mb=%llu map_thp_mb=%llu map_nents_sum=%lld\n",
 		(long long)atomic64_read(&stat_busy_ns),
 		(long long)atomic64_read(&stat_bytes),
 		(long long)atomic64_read(&stat_jobs),
 		(long long)atomic64_read(&stat_cycles),
 		freq_mhz, hmx_ready ? 1 : 0, clients,
-		(unsigned long long)(mem_bytes >> 20));
+		(unsigned long long)(mem_bytes >> 20), mailbox_fault ? 1 : 0,
+		(long long)atomic64_read(&stat_map_calls),
+		(unsigned long long)(atomic64_read(&stat_map_bytes) >> 20),
+		(unsigned long long)(atomic64_read(&stat_map_2m) >> 20),
+		(unsigned long long)(atomic64_read(&stat_map_thp) >> 20),
+		(long long)atomic64_read(&stat_map_nents));
 	mutex_unlock(&session_lock);
 	return i;
 }

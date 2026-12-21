@@ -59,3 +59,39 @@ int oc_render(oc_device *d, struct open_cdsp_render *frame) {
     }
     return ioctl(d->fd, OPEN_CDSP_IOC_RENDER, frame);
 }
+
+int oc_composite(oc_device *dev, uint32_t dst, uint32_t stride, uint32_t height,
+                 const oc_layer *layers, uint32_t count) {
+    if (!dev || !layers || !count || count > OPEN_CDSP_GRAPH_MAX ||
+        (uint64_t)stride * height > UINT32_MAX / 4) {
+        errno = EINVAL;
+        return -1;
+    }
+    struct open_cdsp_graph graph = {.count = count};
+    for (uint32_t i = 0; i < count; ++i) {
+        const oc_layer *l = &layers[i];
+        if (!l->width || !l->height || !l->mode || l->mode > 256 || l->handle == dst ||
+            l->offset_bytes % 4 || l->stride < l->width ||
+            l->x > stride || l->width > stride - l->x ||
+            l->y > height || l->height > height - l->y ||
+            (uint64_t)(l->height - 1) * l->stride + l->width > (UINT32_MAX - l->offset_bytes) / 4) {
+            errno = EINVAL;
+            return -1;
+        }
+        graph.nodes[i].kind = OPEN_CDSP_GRAPH_NODE_NN;
+        struct open_cdsp_nn_op *op = &graph.nodes[i].u.nn;
+        op->op = OPEN_CDSP_NN_COMPOSITE;
+        op->n = l->width;
+        op->count = l->height;
+        op->aux0 = stride;
+        op->aux1 = l->stride;
+        op->aux2 = l->mode;
+        op->bufs[0].handle = dst;
+        op->bufs[0].offset = (l->y * stride + l->x) * 4;
+        op->bufs[0].len = ((l->height - 1) * stride + l->width) * 4;
+        op->bufs[1].handle = l->handle;
+        op->bufs[1].offset = l->offset_bytes;
+        op->bufs[1].len = ((l->height - 1) * l->stride + l->width) * 4;
+    }
+    return ioctl(dev->fd, OPEN_CDSP_IOC_NN_GRAPH, &graph);
+}

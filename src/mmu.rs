@@ -169,6 +169,7 @@ pub(super) unsafe fn init_mmu_and_caches() -> u32 {
         //    [7] 0x3100_0000 (4 MB)   : VTCM lower half (R+W, uncached)
         //    [8] 0x3140_0000 (4 MB)   : VTCM upper half (R+W, uncached)
         //    [9] 0x8b90_8000 (16 KB)  : .kernels (R+X, L1+L2 WB cached)
+        //    [12..13] 128 KB .npusr, [14] 64 KB .npusr_data, [15] 64 KB .fsr
         let entries: [(u32, u32); 6] = [
             make_tlb_id(0x8b90_0000, PAGE_16K, 0xE, CACHE_L1_L2_WB),
             make_tlb_id(0x8b90_4000, PAGE_16K, 0x6, CACHE_UNCACHED),
@@ -201,6 +202,9 @@ pub(super) unsafe fn init_mmu_and_caches() -> u32 {
         tlbw(13, n1_hi, n1_lo);
         let (nd_hi, nd_lo) = make_tlb_id(0x8b95_0000, PAGE_64K, 0x7, CACHE_L1_L2_WB);
         tlbw(14, nd_hi, nd_lo);
+        // [15] 0x8b96_0000..0x8b97_0000 (64 KB) : .fsr FSR Lite code (R+X, L1+L2 WB)
+        let (fr_hi, fr_lo) = make_tlb_id(0x8b96_0000, PAGE_64K, 0xE, CACHE_L1_L2_WB);
+        tlbw(15, fr_hi, fr_lo);
         isync();
 
         // 4. Enable MMU (bit 0), L1 I$ (bit 1), L1 D$ (bit 2), PCYCLE (bit 6),

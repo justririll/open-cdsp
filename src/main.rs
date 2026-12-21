@@ -64,6 +64,9 @@ const CMD_NPUSR_CONV: u32 = 34;
 const CMD_NPUMF_V21: u32 = 35;
 const CMD_NN_OP: u32 = 36;
 const CMD_NN_GRAPH: u32 = 37;
+const CMD_Q40_TILES: u32 = 38;
+const CMD_MOE: u32 = 39;
+const CMD_FSR_LITE: u32 = 40;
 const CMD_MATVEC_Q8_SUPER: u32 = 24;
 const CMD_MATMUL_Q4_BATCH4: u32 = 25;
 const CMD_HMX_PROBE: u32 = 26;
@@ -556,6 +559,9 @@ unsafe fn exec_cmd(
         CMD_NPUMF_V21 => npusr::run_mf_cmd(),
         CMD_NN_OP => npusr::run_nn_cmd(),
         CMD_NN_GRAPH => npusr::run_nn_graph_cmd(a0),
+        CMD_Q40_TILES => npusr::run_q40_tiles(a0, a1, a2),
+        CMD_MOE => npusr::moe::run(a0, a1, a2),
+        CMD_FSR_LITE => npusr::run_fsr_cmd(),
             CMD_MATMUL_Q4_HMX => {
                 // HMX FP16 prefill and single-token Q4 decode.
                 let md = &*(MATVEC_DESC_ADDR as *const MatvecDesc);
@@ -847,10 +853,11 @@ pub unsafe extern "C" fn _start() -> ! {
         "r29 = ##{stack}",
         "r29 = sub(r29, r1)",
         "r30 = #0",
+        "r2 = ##0x8b900000",
+        "evb = r2",
         "p0 = cmp.eq(r0, #0)",
         "if (!p0) jump {worker}",
         "r1 = ##0x8b900000",
-        "evb = r1",
         "jump {main}",
         stack = const STACK_TOP,
         main = sym rust_main,
@@ -867,6 +874,8 @@ pub unsafe extern "C" fn _exc_trap() -> ! {
         "memw(r10 + #0x70) = r11",
         "r11 = p0",
         "memw(r10 + #0x74) = r11",
+        "r11 = htid",
+        "memw(r10 + #0x78) = r11",
         "r11 = ssr",
         "memw(r10 + #0x54) = r11",
         "r11 = elr",
@@ -967,6 +976,9 @@ extern "C" fn worker_main(htid: u32) -> ! {
                     syncht();
                 } else if w.op == 8 {
                     dma_bench_thread(htid);
+                } else if w.op == 31 {
+                    syncht();
+                    npusr::fsr_worker(htid);
                 }
                 w.done.fetch_add(1, Ordering::Release);
             } else {
@@ -1023,7 +1035,7 @@ extern "C" fn rust_main() -> ! {
 
         let t = TELEM_ADDR as *mut Telemetry;
         write_volatile(&raw mut (*t).magic, MAGIC_CDSP);
-        write_volatile(&raw mut (*t).version, 16);
+        write_volatile(&raw mut (*t).version, 24);
         write_volatile(&raw mut (*t).htid, htid);
         write_volatile(&raw mut (*t).rev, rev);
         write_volatile(&raw mut (*t).syscfg, syscfg);

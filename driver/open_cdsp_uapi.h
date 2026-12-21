@@ -85,6 +85,8 @@ struct open_cdsp_dmabuf_req {
 #define OPEN_CDSP_FEATURE_DMABUF   (1U << 12)
 #define OPEN_CDSP_FEATURE_NPUSR    (1U << 13)
 #define OPEN_CDSP_FEATURE_NN_OPS   (1U << 14)
+#define OPEN_CDSP_FEATURE_MAILBOX_QUARANTINE (1U << 15)
+#define OPEN_CDSP_FEATURE_FSR_LITE (1U << 25)
 #define OPEN_CDSP_QUEUE_MAX 32
 #define OPEN_CDSP_MATMUL_AFFINE    (1U << 1)
 
@@ -189,6 +191,55 @@ struct open_cdsp_npumf_req {
 #define OPEN_CDSP_NN_GQA_ATTN      5
 #define OPEN_CDSP_NN_QUANT_Q4I8    6
 #define OPEN_CDSP_NN_DEQUANT_SWIGLU 7
+#define OPEN_CDSP_NN_COMPOSITE      8 /* 4T HVX ARGB8888 Porter-Duff SRC_OVER layer compositor */
+
+/* As COMPOSITE, with source width/height in the raw fparam words (1..16384). */
+#define OPEN_CDSP_NN_BLIT           9
+
+/* Eight source words: kind, BGRA colors A/B, radius, border/blur, size, offset, reserved.
+ * Size and offset use low 16 bits for X, high 16 for Y. */
+#define OPEN_CDSP_NN_PAINT          10
+/* Graph only. Native 512x2048 Q4_0, Q8 activation + 64 float scales, FP32 output. */
+#define OPEN_CDSP_NN_Q40_DIRECT     11
+#define OPEN_CDSP_FEATURE_Q40_DIRECT (1U << 16)
+/* Q40_DIRECT aux0=1 selects 64-row interleaved tiles instead of GGUF order. */
+#define OPEN_CDSP_FEATURE_Q40_TILES (1U << 17)
+/* aux0=2 requires a compact group of 1..8 tiled (up,gate) pairs with
+ * identical fparam0 (SwiGLU limit). The up slot receives the result.
+ * The first u32 of the gate slot publishes the 1-based pair index after
+ * syncht. Clear it before submission and wait for ioctl before arena reuse. */
+#define OPEN_CDSP_FEATURE_Q40_SWIGLU (1U << 18)
+/* One X1E MoE layer, arena input/output are 2048 floats each.
+ * Weight IDs are MAP_WEIGHTS handles local to this open file.
+ * up, gate, tiled down, packed router/shared. */
+struct open_cdsp_moe {
+    __u32 weights[4];
+    __u32 input, output, shared_q6, limit;
+    __u32 cycles, experts[8];
+};
+/* Graph only. 512-row tiles with 2048 columns. aux0=0 Q4_K, 1 Q6_K.
+ * Buffers: tiled weights (read only), F32 input, F32 output. */
+#define OPEN_CDSP_NN_DENSE_K 12
+/* aux0 bits 2:1 select DMA, repeated hot tile, or setup probes.
+ * Only mode zero produces a projection. Probe output is undefined. */
+/* aux0 bit 3 selects 53-vector Q6_K instead of 69-vector Q6_K. */
+/* n=32..16384 by 32, count=256..8192 by 256. aux0=16 is the
+ * 2048x128 BF16 indexer expanded to the 256-row F32 router layout. */
+/* Fused hyper-connection block. n=8192, count=256. aux0 bit 0/1 selects the
+ * 53-vector Q6_K layout for down+inject and up respectively. aux1 is the
+ * activation: 7=SIGMOID, 10=SILU. fparam0/fparam1 are the
+ * SCALE factor and bias as IEEE-754 bits. bufs: [packed down(256)+inject(4)
+ * padded to 288 rows], [packed up 8192 rows], [arena X 8192 f32], [arena up
+ * output 8192 f32], [arena inject output 32 f32]. */
+#define OPEN_CDSP_NN_HC_FUSED 13
+#define OPEN_CDSP_FEATURE_HC_FUSED (1U << 24)
+#define OPEN_CDSP_FEATURE_DENSE_WIDE (1U << 23)
+#define OPEN_CDSP_FEATURE_Q6_PACKED (1U << 22)
+#define OPEN_CDSP_FEATURE_DENSE_PROBE (1U << 21)
+#define OPEN_CDSP_FEATURE_DENSE_K (1U << 20)
+#define OPEN_CDSP_FEATURE_MOE (1U << 19)
+#define OPEN_CDSP_IOC_MOE _IOWR(OPEN_CDSP_IOC_MAGIC, 20, struct open_cdsp_moe)
+#define OPEN_CDSP_IOC_MAP_WEIGHTS _IOWR(OPEN_CDSP_IOC_MAGIC, 19, struct open_cdsp_map_req)
 
 #define OPEN_CDSP_GRAPH_MAX        64
 #define OPEN_CDSP_GRAPH_NODE_NN    0
@@ -237,5 +288,22 @@ struct open_cdsp_graph {
 #define OPEN_CDSP_IOC_NPUMF        _IOWR(OPEN_CDSP_IOC_MAGIC, 16, struct open_cdsp_npumf_req)
 #define OPEN_CDSP_IOC_NN_OP        _IOWR(OPEN_CDSP_IOC_MAGIC, 17, struct open_cdsp_nn_op)
 #define OPEN_CDSP_IOC_NN_GRAPH     _IOWR(OPEN_CDSP_IOC_MAGIC, 18, struct open_cdsp_graph)
+
+/* FSR 4.1.2 Lite fixed 540x960 int8 network (firmware 24+). */
+struct open_cdsp_fsr_req {
+	__u32 input_handle;
+	__u32 input_len;
+	__u32 weights_handle;
+	__u32 weights_len;
+	__u32 output_handle;
+	__u32 output_len;
+	__u32 scratch_handle;
+	__u32 scratch_len;
+	__u32 flags;
+	__u32 reserved;
+	__u64 usecs;          /* out */
+	__u64 phases[8];      /* out */
+};
+#define OPEN_CDSP_IOC_FSR _IOWR(OPEN_CDSP_IOC_MAGIC, 21, struct open_cdsp_fsr_req)
 
 #endif /* _OPEN_CDSP_UAPI_H */

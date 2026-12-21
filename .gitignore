@@ -4,4 +4,13 @@
 *.elf
 *.bin
 *.log
-/some-ai-shit/
+*.so
+*.a
+driver/*.ko
+driver/*.o
+driver/*.mod
+driver/*.mod.c
+driver/*.mod.o
+driver/.*.cmd
+driver/Module.symvers
+driver/modules.order

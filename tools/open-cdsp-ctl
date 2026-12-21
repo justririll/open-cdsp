@@ -3,7 +3,8 @@ set -euo pipefail
 
 RPROC="/sys/class/remoteproc/remoteproc1"
 OPEN_FW="${OPEN_CDSP_FW:-qcom/x1e80100/open-cdsp.mbn}"
-STOCK_FW="${OPEN_CDSP_STOCK_FW:-qcom/x1e80100/ASUSTeK/vivobook-s15/qccdsp8380.mbn}"
+STOCK_FW="${OPEN_CDSP_STOCK_FW:-$(cat "$RPROC/firmware" 2>/dev/null || echo qcom/x1e80100/qccdsp8380.mbn)}"
+[[ "$STOCK_FW" == "$OPEN_FW" ]] && STOCK_FW="${OPEN_CDSP_STOCK_FW:-qcom/x1e80100/qccdsp8380.mbn}"
 SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
 DEFAULT_KMOD="$SCRIPT_DIR/../driver/open_cdsp.ko"
 [[ -f "$DEFAULT_KMOD" ]] || DEFAULT_KMOD="/lib/modules/$(uname -r)/extra/open_cdsp.ko"
@@ -120,7 +121,7 @@ cmd_run() {
     fi
     [[ "$(cat "$RPROC/firmware")" == "$STOCK_FW" && "$(cat "$RPROC/state")" == running && ! -d /sys/module/open_cdsp ]] ||
         { echo "Expected stock CDSP with no open_cdsp driver loaded" >&2; exit 1; }
-    for unit in qwen4-cpu-tuned llama-npu llama-ru-yandex llama-ru-giga npufgd; do
+    for unit in ${OPEN_CDSP_CONFLICT_UNITS:-llama-npu}; do
         if systemctl is-active --quiet "$unit"; then
             echo "Active NPU service: $unit" >&2
             exit 1
@@ -134,7 +135,7 @@ cmd_run() {
         restore_bus=1
         "$BUS_TOOL" 1066
     fi
-    OPEN_CDSP=1 OPEN_CDSP_PLL="${OPEN_CDSP_PLL:-0x44}" \
+    OPEN_CDSP=1 OPEN_CDSP_PLL="${OPEN_CDSP_PLL:-0x49}" \
         LD_LIBRARY_PATH="${LLAMA_LIB}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
         "$@"
 }

@@ -229,7 +229,11 @@ the correction before the horizontal reduction and writes each result once.
 ## ik_llama
 
 Compile [the hook](../llama/open_cdsp_ggml.c) together with
-[open_cdsp_plan.h](../llama/open_cdsp_plan.h) on the include path.
+[open_cdsp_plan.h](../llama/open_cdsp_plan.h),
+[open_cdsp_q40.h](../llama/open_cdsp_q40.h),
+[open_cdsp_moe.h](../llama/open_cdsp_moe.h),
+[open_cdsp_dense.h](../llama/open_cdsp_dense.h) and
+[open_cdsp_wide.h](../llama/open_cdsp_wide.h) on the include path.
 Add the driver include directory for ioctl support. The fork must
 already call the hook from ggml. Set `OPEN_CDSP=1 OPEN_CDSP_API=1`
 and check for `driver compute API v1` in stderr. HMX initializes on
@@ -237,6 +241,167 @@ demand and the hook ignores OPEN_CDSP_PLL. Q4_K correction runs on
 the DSP with affine support, otherwise on the CPU. The mailbox path
 remains the default. Missing API support causes explicit API requests
 to decline offload.
+
+For Q4_0 MoE gate/up projections with 512 rows and 2048 columns, set
+`OPEN_CDSP_MOE=1 OPEN_CDSP_Q40_DIRECT=1 OPEN_CDSP_Q40_TILES=1` in API mode.
+Firmware 19 and the matching driver compact groups of up to 16 tiled
+matrices sharing one activation and consecutive outputs. The ioctl stays
+synchronous. Check the `Q4_0 direct completed` and `requested` counters.
+The first pass packs and pins a copy of each tensor (144 MiB for 256
+experts, 11.25 GiB for 40 pairs). Report setup time separately from
+warm decode. The hook requests transparent huge pages for these copies
+by default. Set `OPEN_CDSP_Q40_THP=0` to test ordinary pages with the
+same alignment. Neither mode changes the GGUF file.
+
+Firmware 20 adds optional `OPEN_CDSP_Q40_SWIGLU=1` for tiled up/gate
+pairs. The DSP applies the activation limit after SiLU and clamps up
+symmetrically. The first output slot holds the product. The second slot
+publishes the one-based pair index. Do not reuse the arena until the
+graph ioctl returns, even if all eight indices are visible.
+
+For the OpenCDSP-enabled ik_llama fork, apply
+[the scheduler patch](../llama/ik-llama-q40-stream.patch) at the fork
+root and rebuild ggml with the updated hook. `OPEN_CDSP_Q40_STREAM=1`
+allows adjacent single-token up/gate and Q4_K down nodes with eight
+routes to overlap. One thread submits the graph, one copies and quantizes
+completed rows and the rest run the existing IQK kernel.
+`OPEN_CDSP_Q40_STREAM=2` also schedules compatible shared experts early
+(Q4_K gate/up and Q4_K or Q6_K down). The scheduler holds their outputs
+until the original graph nodes execute. Other shapes use mode 1 or the
+existing graph path. For testing, use `1v` or `2v` to check streamed down
+against ggml CPU execution and shared results against single-thread IQK.
+The verification mode asserts bitwise equality and affects timing.
+SwiGLU and streaming are off by default.
+
+Use `OPEN_CDSP_Q40_STREAM=2p` to collect per-layer host timings on stderr.
+For five consecutive tg64 runs with 40 routed layers, discard the first
+run with `python3 tools/profile-q40-stream.py --skip 64 run.stderr`.
+`wait` averages the accumulated time waiting for eight cached rows across
+down workers. `slow_wait` measures the worker that finishes last. `copy`
+includes activation quantization. `after_ready` measures submission return
+relative to the producer observing the final DSP marker, and `after_down`
+relative to the final down worker. Negative values mean the submitter
+finished earlier. `exposed` counts only positive after_down delays.
+`join` measures the remaining time until the submitter passes the first
+completion barrier. `drain` includes the result copy and second barrier.
+These intervals overlap. Time uninstrumented runs separately for throughput.
+
+Firmware 21 adds an experimental single-token MoE command for the 40-layer
+Qwen model with 2048 channels, 256 experts, top 8 and 512 hidden units.
+The scheduler patch above replaces 19 nodes per layer, including the
+router, routed Q4_0 up/gate, SwiGLU, Q4_K down and the gated shared
+expert (Q4_K or Q6_K down). The rest of the graph still runs through ggml.
+Keep the streaming path disabled during this test.
+
+Build the cache from the repository root on the inference machine. Use
+a new destination with at least 18,624,806,912 bytes free. The cache
+is tied to the original file identity and timestamps. Keep both files
+unchanged throughout the process and only load trusted caches.
+If the model device number changes after reboot (possible on Btrfs),
+the identity check returns ESTALE. Rebuild the cache from the same
+GGUF and update `OPEN_CDSP_MOE_CACHE` before benchmarking.
+
+```sh
+gcc -O3 -march=native -fPIC -shared -fopenmp -Illama tools/pack-cdsp-moe.c -o pack.so
+python3 tools/pack-cdsp-moe.py "$model" weights.ocdsp pack.so
+gcc -O3 -Illama -Idriver tools/check-cdsp-moe.c -lm -o check-moe
+./check-moe "$model" weights.ocdsp 40
+export OPEN_CDSP=1 OPEN_CDSP_API=1 OPEN_CDSP_MOE=0
+export OPEN_CDSP_MOE_MODEL="$model" OPEN_CDSP_MOE_CACHE="$PWD/weights.ocdsp"
+export OPEN_CDSP_MOE_ONLY=1
+OPEN_CDSP_MOE_VERIFY=1 llama-bench -m "$model" -mmp 1 -rtr 0 -ngl 0 -t 10 -p 0 -n 1 -r 1 2>verify.log
+python3 tools/check-moe-log.py verify.log 1 --routes
+llama-bench -m "$model" -mmp 1 -rtr 0 -ngl 0 -t 10 -p 0 -n 64 -r 3
+```
+
+The standalone check uses a scalar reference. Verification logs relative
+L2 against the original graph and keeps its output. Check for 40
+`MOE_VERIFY` lines per token and a final `CDSP MoE layers=7680` for
+three tg64 runs. The first run includes lazy pinning of 444 MiB per
+layer. On Btrfs the hook may require access to /proc/self/map_files.
+With the MoE cache configured, `OPEN_CDSP_MOE_ONLY=1` disables the legacy
+streaming hook and ordinary OpenCDSP matrix offload. This leaves dense
+projections on the CPU with the settings above. Unset the switch to
+compare against mixed offload. Unset both cache variables to return to
+the original graph. The one-token verification passed relative L2 below
+1e-5 on all 40 layers in the MoE-only run. Repeat with representative
+inputs before drawing conclusions about longer sequences.
+
+Firmware 22 adds an opt-in dense path. Rebuild the driver, firmware and
+hook together. Add `OPEN_CDSP_DENSE_K=1` to the MoE-only example to run
+large Q4_K and Q6_K projections on HVX while keeping the legacy dense
+hook disabled. The new path requires a single contiguous F32 input of
+2048 elements and 4096 to 16384 output rows in multiples of 512.
+It packs weights once per process without requantization, asks Linux
+for transparent huge pages and pins the resulting read-only tiles.
+The packed weights share the `OPEN_CDSP_CACHE_MB` budget with legacy
+slabs. The hook reports successful `DENSE_K` calls and aggregate cycles
+per format. Unsupported operations and allocation failures can fall back
+to ggml. The scheduler patch can combine two projections sharing an
+input and weight type if their combined output fits in 16384 rows.
+Run `tools/check-q40-sim.sh` with the Hexagon SDK on PATH to compare both
+tile formats against the scalar GGUF reference with Q8_1 activations.
+
+Firmware 23 supports 53-vector Q6_K tiles. The dense hook selects these
+when advertised. Use `OPEN_CDSP_Q6_PACKED=0` for the older 69-vector layout
+in the fixed-width path. Both preserve the six weight bits. The shared
+expert in the existing MoE cache keeps its original packing.
+
+For the experimental extended path, apply the matching scheduler patch
+and add `OPEN_CDSP_DENSE_WIDE=1 OPEN_CDSP_CACHE_MB=2304` to the dense
+configuration above. It accepts a single F32 input, immutable contiguous
+Q4_K or Q6_K weights with K divisible by 256 up to 8192, and the 2048 by
+128 BF16 indexer. A partial 32-row tile is padded with zeros. Each
+projection can have up to 262144 rows. The hook pins separate chunks of
+up to 16384 rows for the vocabulary projection and returns all logits.
+The GGUF mapping and tensor addresses must remain stable for the process
+lifetime. Adjacent projections with the same input can share one graph
+submission. Check the actual offload counts and CPU fallbacks before
+interpreting benchmark results.
+
+Set `OPEN_CDSP_PROFILE_GRAPH=64` to sample graph number 64 on the first
+worker. Run `python3 tools/profile-cdsp-nodes.py bench.stderr` to summarize
+the wall times through each node's last barrier. The offload counter
+tracks the single-token MoE and dense paths. Use it with legacy offload
+disabled. The cold tg64 pass includes packing and page pinning. For
+throughput use `-n 64 -r 6` and report the last five samples separately.
+
+Build the standalone probe with
+`gcc -O2 -Wall -Illama -Idriver tools/probe-cdsp-dense.c -o probe-dense`.
+Run `./probe-dense weights.ocdsp` on an idle device. Columns are median
+cycles over 11 samples after two warmups. Formats 0, 1 and 9 mean Q4_K,
+69-vector Q6_K and 53-vector Q6_K. DMA and hot compute include setup.
+Hot compute loads one tile before repeating it. Only normal mode writes
+the output. The file samples use the first layer and the same byte count
+as the anonymous mapping. The probe reads smaps while the pins are live.
+
+For intermediate comparisons build the firmware with `--features moe-trace`,
+set `OPEN_CDSP_MOE_TRACE=1` alongside `OPEN_CDSP_MOE_VERIFY=1`, and pass
+`--trace --routes` to the checker. The diagnostic build reserves 775
+additional 128-byte vectors after the result for requests with input
+offset 128 and output offset 0x100000. Use it only with the matching hook.
+It copies activations and down projections from VTCM after DMA completes.
+Normal requests use input offset zero. Use a standard build for deployment.
+
+Set `OPEN_CDSP_MOE_REPLAY=1` in the same verification process and pass
+`--replay` to the checker to run three additional commands per layer.
+Input offsets 256 and 384 replay IQK Q8_1_X4 blocks (expanded to the DSP
+layout) and CPU SwiGLU floats respectively. Offset 512 replays eight CPU
+down outputs with the shared contribution zeroed. All replays reuse the
+same layer input, validate the expert order, and require the matching
+diagnostic firmware. The checker compares 128 routed blocks per layer
+(5120 per token, 10240 half precision fields) and all 320 individual
+expert outputs. These calls are excluded from throughput measurements.
+
+The checker reports mean pcycles per layer. Shared work is separate from
+the sum across the eight routed experts. The wait columns include only
+exposed waits. The final trace copy is excluded. Stage 9 checks normalized
+router probabilities, 11 and 12 check routed SwiGLU and down, 13 reconstructs
+their weighted sum, 15 and 16 check shared SwiGLU and down, and 17
+reconstructs the gated shared output. `MOE_SCALE` logs changes to the
+binary16 scale and scaled sum when re-quantizing the two captured
+activation vectors on the host. This diagnostic never replaces CPU
+reference outputs or changes the acceptance threshold.
 
 The dense hook accepts F32 activations for Q4_0, Q4_K, Q3_K, Q8_0,
 Q4_1 (affine Q4), Q5_0 and Q6_K (expanded once to signed Q8). Firmware
@@ -282,13 +447,13 @@ team patch also routes shared SwiGLU projections with `OPEN_CDSP_MOE=1`.
 Activation and routing remain on CPU. Check `HMX_DECODE` at process exit
 for completed dense and queued products. FP16 and HVX results can differ.
 
-On the Vivobook, build the matching module and release firmware in the
+On the target X1E Linux machine, build the matching module and release firmware in the
 project and put the patched library at `target/ik-hook/libggml.so`.
 From the project directory run:
 
 ```sh
-sudo tools/run-hmx-decode /root/ik_llama-x1e/build/bin/llama-bench \
-  -m /path/to/Qwen4-35B-A3B-Q4_K_M.gguf \
+sudo tools/run-hmx-decode /path/to/ik_llama/build/bin/llama-bench \
+  -m /path/to/model.gguf \
   -ngl 0 -t 6 -p 0 -n 32 -r 3 -mmp 1 -rtr 0
 ```
 

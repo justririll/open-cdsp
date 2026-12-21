@@ -2,35 +2,31 @@
 
 **Open-source bare-metal Hexagon V73 CDSP firmware, Linux kernel driver (`/dev/open-cdsp`), and compute runtime for Qualcomm Snapdragon X Elite (`x1e80100`).**
 
-`open-cdsp` replaces the proprietary CDSP firmware (`qccdsp8380.mbn`) and FastRPC/QNN stack on Linux EL2-booted Snapdragon X Elite laptops with a clean-room `#![no_std]` Rust + Hexagon V73 assembly stack giving direct access to **HVX** (4× 128-byte vector contexts), **HMX** (32×32 matrix engine), **8 MB VTCM**, **per-thread User DMA**, and **zero-copy SMMU / `dma-buf` memory sharing**.
+`open-cdsp` replaces the proprietary CDSP firmware (`qccdsp8380.mbn`) and FastRPC/QNN stack on Linux EL2-booted Snapdragon X Elite devices with a clean-room `#![no_std]` Rust + Hexagon V73 assembly stack giving direct access to **HVX** (4× 128-byte vector contexts), **HMX** (32×32 matrix engine), **8 MB VTCM**, **per-thread User DMA**, and **zero-copy SMMU / `dma-buf` memory sharing**.
 
 ---
 
-## Highlights & Verified Performance (Snapdragon X Elite `x1e80100`, Linux 7.4)
+## Capabilities
 
-| Workload | Precision / Engine | Measured Result |
-| :--- | :--- | :--- |
-| **User DMA Peak Bandwidth** | 4 parallel per-thread DMA chains (`1066 MHz` bus) | **`59.8 GB/s`** |
-| **LLM Prefill (`Qwen3-4B Q4_0`)** | Exact 2-pass `INT8 HMX` (`N=64`) + overlapped HVX unpack | **`181.6 t/s`** (`pp256`), `159.7 t/s` (`pp64`) |
-| **LLM Decode (`Qwen3-4B Q4_0`)** | 4-thread HVX dual-`vrmpy` (`N=1` / `N=2`) | **`25–32.5 t/s`** (`38–50 GB/s` e2e) |
-| **MoE Decode (`Qwen4-35B-A3B` + MTP-1)** | Batched `N=2` HVX + async CPU overlap (`OPEN_CDSP_IOC_SUBMIT`) | **`33.1 t/s`** (97.7% MTP accept) |
-| **x2 Super-Resolution (`720p → 1440p`)** | `OPEN_CDSP_IOC_NPUSR` (HMX wavefront + 2D User DMA) | **`4.47 ms/frame` host** (`4.28 ms` DSP, bit-for-bit exact) |
-| **Optical Flow / Framegen (`MFNetV21`)** | `OPEN_CDSP_IOC_NPUMF` (8-stage HMX + 4T HVX SAD CV) | **`10.57 ms/frame` host** (`10.37 ms` DSP, `0.213 px` error) |
-| **Idle Power Management** | Automatic Q6 PLL drop (`441.6 MHz`) + NSP rail release + `pause(#255)` | **`clients=0` → `441 MHz` idle** |
+- **LLM & MoE Inference:** 4-thread HVX quantized GEMV/GEMM (`Q4_0`, `Q4_K`, `Q6_K`, `Q3_K`, `Q8`, `INT8`), exact 2-pass `INT8 HMX` prefill, batched `OPEN_CDSP_IOC_SUBMIT` / async `_START`+`_WAIT`, and on-NPU NN graph ops (`OPEN_CDSP_IOC_NN_GRAPH`).
+- **Real-Time Vision / Super-Resolution / Frame Generation:**
+  - `OPEN_CDSP_IOC_NPUSR` — 2× Super-Resolution (HMX wavefront + 2D User DMA).
+  - `OPEN_CDSP_IOC_NPUMF` — Optical Flow / Frame Generation (8-stage HMX + 4-thread HVX SAD cost volumes, MFNetV2.1 / MFNetV3).
+  - `OPEN_CDSP_IOC_FSR` — FSR 4.1.2 Lite INT8 network (`960×540` and `1280×720` inputs, VTCM-fused 4-thread execution preserving resident MFNet weights).
+- **2D HVX Compositing & Rendering:** premultiplied ARGB8888 layer compositing (`oc_composite`) and 2D drawing ops (`OPEN_CDSP_NN_BLIT`, `OPEN_CDSP_NN_PAINT`).
+- **Zero-Copy Memory & Power Management:** Vulkan/GPU ↔ NPU `dma-buf` import (`OPEN_CDSP_IOC_MAP_DMABUF`), multi-client session serialization, and automatic low-power idle (`clients=0` drops NSP rail, slews Q6 PLL to `441.6 MHz`, and parks all 4 threads in `pause(#255)`).
 
 ---
 
 ## Architecture
 
-- **`src/`** — Bare-metal `#![no_std]` Rust firmware for Hexagon V73 (`T0..T3` hardware threads, JTLB inline 36-bit SMMU window mapping, HVX `Q4`/`Q6_K`/`Q8`/`INT8` kernels, `INT8 HMX` `N=64` prefill, and `CMD_NPUSR_CONV` / `CMD_NPUMF_V21` vision/SR/framegen engines).
-- **`driver/`** — Clean-room Linux kernel module (`open_cdsp.c`, `open_cdsp_uapi.h`, GPL-2.0) exposing `/dev/open-cdsp`:
-  - `OPEN_CDSP_IOC_MAP_USER` & **`OPEN_CDSP_IOC_MAP_DMABUF`** (zero-copy Vulkan/GPU ↔ NPU `dma-buf` import into CDSP SMMU context banks, up to 24+ GB).
-  - `OPEN_CDSP_IOC_MATMUL` / `OPEN_CDSP_IOC_SUBMIT` (up to 32 ops per doorbell) + async `_START` / `_WAIT`.
-  - `OPEN_CDSP_IOC_NPUSR` & `OPEN_CDSP_IOC_NPUMF` (dedicated SR & optical-flow/framegen ioctls).
-  - `/sys/class/misc/open-cdsp/stats` sysfs telemetry (`busy_ns`, `bytes`, `jobs`, `cycles`, `freq_mhz`, `hmx`, `clients`, `mem_mb`).
-- **`llama/`** — Drop-in `ggml` backend hook (`open_cdsp_ggml.c`) for `llama.cpp` / `ik_llama.cpp` / `buun-llama-cpp`.
-- **`tools/`** — `open-cdsp-ctl` (firmware/driver lifecycle), `open-cdsp-bus` (AXIM bus level switch), `open-cdsp-top` (live NPU monitor TUI/JSON), and verification suites (`test_npusr.c`, `check-*.c`).
-- **`DOCS.md`** — Full integration and kernel authoring guide (UAPI lifecycle, exact memory layouts, VTCM/TLB maps, and custom kernel instructions).
+- **`src/`** — Bare-metal `#![no_std]` Rust firmware for Hexagon V73 (`T0..T3` hardware threads, JTLB inline 36-bit SMMU window mapping, HVX/HMX compute kernels, and vision/SR/framegen bridges).
+- **`npusr_bare/`** — Freestanding Hexagon C/HVX/HMX kernels (`fsr_lite.c`, `npusr_mf.h`, `npusr_core.inc`, `nn_ops.c`, `moe.h`, `hmx_ops.S`).
+- **`driver/`** — Clean-room Linux kernel module (`open_cdsp.c`, `open_cdsp_uapi.h`, GPL-2.0) exposing `/dev/open-cdsp` and `/sys/class/misc/open-cdsp/stats`.
+- **`api/`** — Lightweight C client library (`ocdsp.h`, `ocdsp.c`).
+- **`llama/`** — Drop-in `ggml` backend hook (`open_cdsp_ggml.c`) for `llama.cpp` / `ik_llama.cpp`.
+- **`tools/`** — `open-cdsp-ctl` (firmware/driver lifecycle), `open-cdsp-bus` (AXIM bus level switch), `open-cdsp-top` (live NPU monitor TUI/JSON), and verification utilities.
+- **`DOCS.md`** — Integration and kernel authoring guide (UAPI lifecycle, memory layouts, VTCM/TLB maps, and custom kernel instructions).
 
 ---
 

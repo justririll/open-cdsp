@@ -48,6 +48,23 @@ struct OcdspNpumfCall {
 }
 
 #[repr(C)]
+struct OcdspFsrCall {
+    in_ptr: *const u8,
+    w_ptr: *const u8,
+    out_ptr: *mut u8,
+    scratch_ptr: *mut u8,
+    w_len: u32,
+    scratch_len: u32,
+    flags: u32,
+    in_len: u32,
+    out_len: u32,
+    reserved: u32,
+    usecs: u64,
+    phases: [u64; 8],
+    err: u32,
+}
+
+#[repr(C)]
 struct OcdspNnCall {
     op: u32,
     n: u32,
@@ -70,7 +87,15 @@ unsafe extern "C" {
     static mut __npusr_bss_end: u32;
     fn npusr_bare_run_sr(c: *mut OcdspNpusrCall) -> u32;
     fn npusr_bare_run_mf(c: *mut OcdspNpumfCall) -> u32;
+    fn fsr_lite_setup(c: *mut OcdspFsrCall) -> u32;
+    fn fsr_lite_run_t0(c: *mut OcdspFsrCall);
+    fn fsr_lite_worker(htid: u32);
+    fn fsr_worker_arrive(htid: u32, stage: u32);
+    fn fsr_lite_dump_debug(out: *mut u8);
     fn npusr_invalidate_vtcm_cache();
+    fn npusr_fsr_preserve_mf_vtcm();
+    fn ocdsp_q40_swiglu(pair: *const u8, out: *mut u8, limit: u32);
+    fn ocdsp_q40_prepare(x: *const u8);
     fn ocdsp_nn_exec(c: *const OcdspNnCall) -> u32;
 }
 
@@ -112,8 +137,10 @@ pub(crate) unsafe fn poll_worker(htid: u32) -> bool {
         let arg = WORKER_ARG[idx].load(Ordering::Relaxed) as *mut u8;
         WORKER_GO[idx].store(0, Ordering::Relaxed);
         if f_addr != 0 {
+            unsafe { isync() };
             let f: WorkerFn = unsafe { core::mem::transmute(f_addr as usize) };
             f(arg);
+            unsafe { syncht() };
         }
         WORKER_DONE[idx].store(1, Ordering::Release);
         return true;
@@ -297,8 +324,123 @@ pub(crate) unsafe fn run_mf_cmd() -> (u32, u32) {
     }
 }
 
+#[inline(never)]
+#[unsafe(link_section = ".fsr")]
+pub(crate) unsafe fn run_fsr_cmd() -> (u32, u32) {
+    unsafe {
+        ensure_hmx_ssr();
+        let m = (TELEM_ADDR + 0x100) as *const u32;
+        let in_lo = read_volatile(m.add(0));
+        let in_hi = read_volatile(m.add(1));
+        let in_len = read_volatile(m.add(2));
+        let w_lo = read_volatile(m.add(3));
+        let w_hi = read_volatile(m.add(4));
+        let w_len = read_volatile(m.add(5));
+        let out_lo = read_volatile(m.add(6));
+        let out_hi = read_volatile(m.add(7));
+        let out_len = read_volatile(m.add(8));
+        let scr_lo = read_volatile(m.add(9));
+        let scr_hi = read_volatile(m.add(10));
+        let scr_len = read_volatile(m.add(11));
+        let flags = read_volatile(m.add(12));
+
+        let mut slot = 0u32;
+        let in_va = map_buf(in_lo, in_hi, in_len, CACHE_NONE_SHARED, &mut slot);
+        let w_va = map_buf(w_lo, w_hi, w_len, CACHE_NONE_SHARED, &mut slot);
+        let out_va = map_buf(out_lo, out_hi, out_len, CACHE_NONE_SHARED, &mut slot);
+        let scr_va = map_buf(scr_lo, scr_hi, scr_len, CACHE_L1_L2_WB, &mut slot);
+        isync();
+        if in_va == 0 || w_va == 0 || out_va == 0 || scr_va == 0 {
+            return (0x200 + 42, slot);
+        }
+        // User DMA reads the mapped input/output VAs: sync its JTLB view.
+        crate::dma::dma_tlb_sync();
+        // FSR uses VTCM from base 0x3100_0000; drop stale npusr/MF weight caches.
+        npusr_fsr_preserve_mf_vtcm();
+        let mut call = OcdspFsrCall {
+            in_ptr: in_va as *const u8,
+            w_ptr: w_va as *const u8,
+            out_ptr: out_va as *mut u8,
+            scratch_ptr: scr_va as *mut u8,
+            w_len,
+            scratch_len: scr_len,
+            flags,
+            in_len,
+            out_len,
+            reserved: 0,
+            usecs: 0,
+            phases: [0; 8],
+            err: 0,
+        };
+        let setup_err = fsr_lite_setup(&raw mut call);
+        if setup_err != 0 {
+            return (setup_err, 0);
+        }
+        let w = &mut *(crate::WORK_DESC_ADDR as *mut crate::WorkDesc);
+        w.op = 31;
+        w.done.store(0, Ordering::Release);
+        syncht();
+        let c0 = read_pcycle();
+        let dbg_mode = (call.flags & 1) != 0;
+        w.epoch.fetch_add(1, Ordering::Release);
+        if !dbg_mode {
+            fsr_lite_run_t0(&raw mut call);
+        }
+        let deadline = read_pcycle().wrapping_add(2_000_000_000u64);
+        while w.done.load(Ordering::Acquire) < 3
+            && read_pcycle() < deadline
+        {
+            asm!("pause(#4)", options(nomem, nostack, preserves_flags));
+        }
+        if dbg_mode || w.done.load(Ordering::Acquire) < 3 {
+            for _ in 0..200000 {
+                asm!("pause(#100)", options(nomem, nostack, preserves_flags));
+            }
+            asm!(
+                "syncht",
+                "l2gcleaninv",
+                "syncht",
+                options(nostack, preserves_flags),
+            );
+            syncht();
+            fsr_lite_dump_debug(call.out_ptr);
+            syncht();
+            return (0xdead_0031, w.done.load(Ordering::Acquire));
+        }
+        call.usecs = read_pcycle().wrapping_sub(c0) / 1402;
+        for p in call.phases.iter_mut() {
+            *p = p.saturating_mul(4);
+        }
+        let err = 0u32;
+        npusr_fsr_preserve_mf_vtcm();
+        asm!("syncht", "l2gcleaninv", "syncht", options(nostack, preserves_flags));
+
+        let res = (TELEM_ADDR + 0x500) as *mut u64;
+        write_volatile(res.add(0), call.usecs);
+        for i in 0..8 {
+            write_volatile(res.add(1 + i), call.phases[i]);
+        }
+        syncht();
+        (if err != 0 { err } else { call.err }, call.usecs as u32)
+    }
+}
+
+#[inline(never)]
+#[unsafe(link_section = ".fsr")]
+pub(crate) unsafe fn fsr_worker(htid: u32) {
+    unsafe {
+        // Enable HMX alongside this hardware thread's dedicated HVX context (XA=4+htid).
+        let ssr: u32 = 0xC400_0000 | ((4 + (htid & 7)) << 27);
+        asm!("ssr = {v}", "isync", v = in(reg) ssr, options(nostack, preserves_flags));
+        fsr_worker_arrive(htid, 1);
+        crate::dma::dma_engine_init();
+        fsr_worker_arrive(htid, 2);
+        fsr_lite_worker(htid);
+    }
+}
+
 /// Resolve an NN buffer argument: if `len == 0` -> null; if `pa_hi == 0xFFFF_FFFF` -> arena VA (`pa_lo`);
-/// otherwise map 36-bit SMMU PA into JTLB (`CACHE_NONE_SHARED`) and return VA.
+/// otherwise map 36-bit SMMU PA into JTLB (`CACHE_L1_L2_WB`) and return VA.
 unsafe fn resolve_nn_ptr(pa_lo: u32, pa_hi: u32, len: u32, slot: &mut u32) -> *mut u8 {
     if len == 0 {
         return core::ptr::null_mut();
@@ -308,6 +450,147 @@ unsafe fn resolve_nn_ptr(pa_lo: u32, pa_hi: u32, len: u32, slot: &mut u32) -> *m
     }
     let va = unsafe { map_buf(pa_lo, pa_hi, len, CACHE_L1_L2_WB, slot) };
     va as *mut u8
+}
+
+/// Validate a direct GGUF node before issuing DMA. Arena addresses are VAs.
+unsafe fn q40_node(m: *const u32) -> Option<(u32, u32, u32, u32)> {
+    unsafe {
+        let lo = read_volatile(m.add(8));
+        let hi = read_volatile(m.add(9));
+        let x = read_volatile(m.add(11));
+        let y = read_volatile(m.add(14));
+        if read_volatile(m.add(1)) != 512 || read_volatile(m.add(2)) != 2048
+            || hi == u32::MAX || lo & 1 != 0 || read_volatile(m.add(10)) != 589824
+            || read_volatile(m.add(12)) != u32::MAX || read_volatile(m.add(13)) != 2304
+            || read_volatile(m.add(15)) != u32::MAX || read_volatile(m.add(16)) != 2048
+            || (x | y) & 127 != 0 || x < 0x8c00_0000 || x > 0x8d00_0000 - 2304
+            || y < 0x8c00_0000 || y > 0x8d00_0000 - 2048 {
+            return None;
+        }
+        Some((lo, hi, x, y))
+    }
+}
+
+/// Run consecutive experts sharing an activation. Return (error, completed).
+#[inline(never)]
+#[unsafe(link_section = ".kernels")]
+unsafe fn run_q40(mut m: *const u32, limit: u32) -> (u32, u32) {
+    unsafe {
+        syncht();
+        let Some((lo, hi, x, y)) = q40_node(m) else { return (0xdead_0001, 0) };
+        ensure_hmx_ssr();
+        invalidate_vtcm_cache();
+        let layout = read_volatile(m.add(3));
+        // A 576 KiB expert spans at most two 16 MiB pages. Reserve up to
+        // 32 of the 48 dynamic TLB slots and sync the DMA engine just once.
+        let mut jobs = [(0u32, 0u32); 16];
+        let mut slot = 0;
+        let first = map_buf(lo, hi, 589824, CACHE_L1_L2_WB, &mut slot);
+        if first == 0 { return (0xdead_0001, 0); }
+        jobs[0] = (first, y);
+        let mut n = 1;
+        let mut prev = y;
+        for job in &mut jobs[1..limit.min(16) as usize] {
+            if (prev + 2048 > x && x + 2304 > prev)
+                || read_volatile(m.add(27)) != 0 || read_volatile(m.add(28)) != 11
+                || read_volatile(m.add(31)) != layout {
+                break;
+            }
+            m = m.add(28);
+            let Some((lo, hi, nx, ny)) = q40_node(m) else { break };
+            if nx != x { break; }
+            let va = map_buf(lo, hi, 589824, CACHE_L1_L2_WB, &mut slot);
+            if va == 0 { break; }
+            *job = (va, ny);
+            prev = ny;
+            n += 1;
+        }
+        exec_q40_jobs(&jobs[..n], layout, x, None)
+    }
+}
+
+/// Firmware 19 compact command. Only the two address words vary by expert.
+#[inline(never)]
+#[unsafe(link_section = ".kernels")]
+pub(crate) unsafe fn run_q40_tiles(flags: u32, x: u32, y: u32) -> (u32, u32) {
+    let count = flags & !0x100;
+    let fused = flags & 0x100 != 0;
+    if fused && count & 1 != 0 { return (0xdead_0001, 0); }
+    if count == 0 || count > 16 || (x | y) & 127 != 0
+        || x < 0x8c00_0000 || x > 0x8d00_0000 - 2304
+        || y < 0x8c00_0000 || y > 0x8d00_0000 - count * 2048
+        || (x + 2304 > y && y + count * 2048 > x) {
+        return (0xdead_0001, 0);
+    }
+    unsafe {
+        syncht();
+        ensure_hmx_ssr();
+        invalidate_vtcm_cache();
+        let mut jobs = [(0u32, 0u32); 16];
+        let mut slot = 0;
+        let base = (TELEM_ADDR + 0x800) as *const u32;
+        let batch = &mut jobs[..count as usize];
+        for (i, job) in batch.iter_mut().enumerate() {
+            let lo = read_volatile(base.add(2*i));
+            let hi = read_volatile(base.add(2*i+1));
+            if hi > 15 || lo & 1 != 0 { return (0xdead_0001, 0); }
+            let va = map_buf(lo, hi, 589824, CACHE_L1_L2_WB, &mut slot);
+            if va == 0 { return (0xdead_0001, 0); }
+            *job = (va, y + i as u32 * 2048);
+        }
+        let limit = fused.then(|| read_volatile(base.add(32)));
+        let (err, done) = exec_q40_jobs(batch, 1, x, limit);
+        syncht();
+        if err == 0 { (done, 0) } else { (err, done) }
+    }
+}
+
+#[inline(never)]
+#[unsafe(link_section = ".kernels")]
+unsafe fn exec_q40_jobs(jobs: &[(u32, u32)], layout: u32, x: u32, limit: Option<u32>) -> (u32, u32) {
+    use crate::dma::{dma_desc, dma_issue, dma_tlb_sync, dma_wait};
+    unsafe {
+        let n = jobs.len();
+        let first = jobs[0].0;
+        isync();
+        dma_tlb_sync();
+        let banks = [0x3110_0000u32, 0x3150_0000];
+        let desc = dma_desc(0);
+        dma_issue(desc, x, 2304, 0x3100_0000);
+        dma_wait();
+        dma_issue(desc, first, 589824, banks[0]);
+        if layout == 1 { ocdsp_q40_prepare(0x3100_0000 as *const u8); }
+        dma_wait();
+
+        for (i, &(_, y)) in jobs.iter().enumerate() {
+            let bank = i & 1;
+            if i + 1 < n {
+                dma_issue(desc, jobs[i + 1].0, 589824, banks[bank ^ 1]);
+            }
+            // The first 2304 bytes hold the activation. Keep both GEMVs
+            // local until the pair is complete, below the first DMA bank.
+            let pair = 0x3100_1000u32;
+            let output = if limit.is_some() { pair + bank as u32 * 2048 } else { y };
+            let call = OcdspNnCall {
+                op: 11, n: 512, count: 2048, aux0: layout, aux1: 0, aux2: 0,
+                fparam0: 0.0, fparam1: 0.0,
+                a: banks[bank] as *mut u8, b: 0x3100_0000 as *mut u8, c: output as *mut u8,
+                d: core::ptr::null_mut(), e: core::ptr::null_mut(), f: core::ptr::null_mut(),
+            };
+            let err = ocdsp_nn_exec(&raw const call);
+            if let Some(bits) = limit {
+                if bank == 1 && err == 0 {
+                    ocdsp_q40_swiglu(pair as *const u8, jobs[i-1].1 as *mut u8, bits);
+                    // Publish after all 512 floats have reached the uncached arena.
+                    syncht();
+                    write_volatile(y as *mut u32, (i as u32 + 1) / 2);
+                }
+            }
+            if i + 1 < n { dma_wait(); }
+            if err != 0 { return (err, i as u32); }
+        }
+        (0, n as u32)
+    }
 }
 
 #[inline(never)]
@@ -323,6 +606,10 @@ unsafe fn exec_nn_from_ptr(m: *const u32) -> (u32, u32) {
         let fparam0 = f32::from_bits(read_volatile(m.add(6)));
         let fparam1 = f32::from_bits(read_volatile(m.add(7)));
 
+        syncht();
+        if op == 11 {
+            return (run_q40(m, 1).0, op);
+        }
         let mut slot = 0u32;
         let mut ptrs = [core::ptr::null_mut::<u8>(); 6];
         for i in 0..6 {
@@ -330,7 +617,31 @@ unsafe fn exec_nn_from_ptr(m: *const u32) -> (u32, u32) {
             let lo = read_volatile(m.add(base));
             let hi = read_volatile(m.add(base + 1));
             let len = read_volatile(m.add(base + 2));
+            if matches!(op, 8..=10) {
+                // Both rectangles must fit their declared byte spans, including row padding.
+                if i >= 2 { break; }
+                let (n, count) = if op == 10 && i == 1 {
+                    (8, 1)
+                } else if op == 9 && i == 1 {
+                    (fparam0.to_bits(), fparam1.to_bits())
+                } else {
+                    (n, count)
+                };
+                if op >= 9 && (n > 16384 || count > 16384) {
+                    return (0xdead_0001, op);
+                }
+                let stride = if i == 0 { aux0 } else { aux1 };
+                let stride = if stride == 0 { n } else { stride };
+                if n == 0 || count == 0 || stride < n || aux2 > 256 || lo & 3 != 0
+                    || (count - 1) as u64 * stride as u64 + n as u64 > (len / 4) as u64
+                {
+                    return (0xdead_0001, op);
+                }
+            }
             ptrs[i] = resolve_nn_ptr(lo, hi, len, &mut slot);
+            if matches!(op, 8..=10) && ptrs[i].is_null() {
+                return (0xdead_0001, op);
+            }
         }
         if slot > 0 {
             isync();
@@ -368,8 +679,21 @@ pub(crate) unsafe fn run_nn_graph_cmd(count: u32) -> (u32, u32) {
             let node = (TELEM_ADDR + 0x800 + (i as usize) * 112) as *const u32;
             let kind = read_volatile(node.add(0));
             if kind == 0 {
-                let (err, op) = exec_nn_from_ptr(node.add(1));
-                if op == 5 {
+                let node_op = read_volatile(node.add(1));
+                let (err, op) = if node_op == 12 {
+                    (moe::dense(node.add(1), i != 0), 12)
+                } else if node_op == 13 {
+                    (moe::hc_fused(node.add(1)), 13)
+                } else if node_op == 11 {
+                    let (err, done) = run_q40(node.add(1), count - i);
+                    i += done;
+                    if err == 0 { continue; }
+                    (err, 11)
+                } else {
+                    exec_nn_from_ptr(node.add(1))
+                };
+                // Publish cached framebuffer writes once after the last layer.
+                if matches!(op, 5 | 8..=10) {
                     need_l2_flush = true;
                 }
                 if err != 0 {
@@ -426,3 +750,6 @@ pub(crate) unsafe fn run_nn_graph_cmd(count: u32) -> (u32, u32) {
         (count, 0)
     }
 }
+
+#[path = "npusr_moe.rs"]
+pub(crate) mod moe;

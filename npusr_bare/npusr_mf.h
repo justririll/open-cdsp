@@ -606,12 +606,10 @@ mf_sad_px1(const uint8_t *a, const uint8_t *b)
    return (uint8_t)(sad >= 255 ? 0 : (255 - sad));
 }
 
-/* Zero-branch interior 4-pixel HVX SAD sim */
+/* Pure-register 4-pixel HVX SAD sim */
 static inline HVX_Vector
-mf_sad4_fast(const uint8_t *pa_ptr, const uint8_t *pb_ptr, HVX_Vector v255, HVX_Vector v_lane0)
+mf_sad4_vec(HVX_Vector va, HVX_Vector vb, HVX_Vector v255, HVX_Vector v_lane0)
 {
-   HVX_Vector va = *(const mf_hvx_uvec *)pa_ptr;
-   HVX_Vector vb = *(const mf_hvx_uvec *)pb_ptr;
    HVX_Vector vd = Q6_Vub_vabsdiff_VubVub(va, vb);
    HVX_Vector vw = Q6_Vw_vrmpy_VubRb(vd, 0x01010101);
    vw = Q6_Vw_vadd_VwVw(vw, Q6_V_vror_VR(vw, 4));
@@ -619,6 +617,21 @@ mf_sad4_fast(const uint8_t *pa_ptr, const uint8_t *pb_ptr, HVX_Vector v255, HVX_
    vw = Q6_Vw_vadd_VwVw(vw, Q6_V_vror_VR(vw, 16));
    HVX_Vector vsad = Q6_Vuw_vlsr_VuwR(vw, 5);
    return Q6_V_vand_VV(Q6_Vub_vsub_VubVub_sat(v255, vsad), v_lane0);
+}
+
+/* Zero-branch interior 4-pixel HVX SAD sim */
+static inline HVX_Vector
+mf_sad4_fast(const uint8_t *pa_ptr, const uint8_t *pb_ptr, HVX_Vector v255, HVX_Vector v_lane0)
+{
+   HVX_Vector va = *(const mf_hvx_uvec *)pa_ptr;
+   HVX_Vector vb = *(const mf_hvx_uvec *)pb_ptr;
+   return mf_sad4_vec(va, vb, v255, v_lane0);
+}
+
+static inline void
+mf_dcfetch(const void *p)
+{
+   __asm__ volatile("dcfetch(%0)" :: "r"(p));
 }
 
 static inline HVX_Vector
@@ -698,7 +711,39 @@ mf_sad_cv_summary_worker(int tid, void *varg)
                continue;
             }
             const uint8_t *rb = rb_arr[di];
-            if (is_interior) {
+            if (is_interior && rx == 2) {
+               const size_t xoff = (size_t)x * 32;
+               const HVX_Vector va_p = *(const mf_hvx_uvec *)(ra + xoff - 128);
+               const HVX_Vector va_c = *(const mf_hvx_uvec *)(ra + xoff);
+               const HVX_Vector va_n = *(const mf_hvx_uvec *)(ra + xoff + 128);
+               const HVX_Vector vb_p = *(const mf_hvx_uvec *)(rb + xoff - 128);
+               const HVX_Vector vb_c = *(const mf_hvx_uvec *)(rb + xoff);
+               const HVX_Vector vb_n = *(const mf_hvx_uvec *)(rb + xoff + 128);
+               const HVX_Vector vas[5] = {
+                  Q6_V_valign_VVR(va_n, va_c, 64),
+                  Q6_V_valign_VVR(va_n, va_c, 32),
+                  va_c,
+                  Q6_V_valign_VVR(va_c, va_p, 96),
+                  Q6_V_valign_VVR(va_c, va_p, 64),
+               };
+               const HVX_Vector vbs[5] = {
+                  Q6_V_valign_VVR(vb_c, vb_p, 64),
+                  Q6_V_valign_VVR(vb_c, vb_p, 96),
+                  vb_c,
+                  Q6_V_valign_VVR(vb_n, vb_c, 32),
+                  Q6_V_valign_VVR(vb_n, vb_c, 64),
+               };
+               for (int idx = 0; idx < 5; idx++, k++) {
+                  HVX_Vector vc = mf_sad4_vec(vas[idx], vbs[idx], v255, v_lane0);
+                  int cb = k >> 5;
+                  int c  = k & 31;
+                  v_out[cb] = Q6_V_vor_VV(v_out[cb], c ? Q6_V_vror_VR(vc, 128 - c) : vc);
+                  HVX_VectorPred qgt = Q6_Q_vcmp_gt_VubVub(vc, v_max);
+                  v_max = Q6_Vub_vmax_VubVub(v_max, vc);
+                  v_bk  = Q6_V_vmux_QVV(qgt, Q6_V_vsplat_R(k * 0x01010101), v_bk);
+                  v_sum = Q6_Vh_vadd_VhVh(v_sum, vc);
+               }
+            } else if (is_interior) {
                const uint8_t *rap = ra + (size_t)(x + rx) * 32;
                const uint8_t *rbp = rb + (size_t)(x - rx) * 32;
                for (int dx = -rx; dx <= rx; dx++, k++, rap -= 32, rbp += 32) {
@@ -835,6 +880,20 @@ mf_warpC_worker(int tid, void *varg)
          tmpl[25] = (uint8_t)mf_clamp_i(128 + 12 * (q0y - 16 * s0y), 0, 255);
          tmpl[26] = (uint8_t)mf_clamp_i(128 + 12 * (q1x - 16 * s1x), 0, 255);
          tmpl[27] = (uint8_t)mf_clamp_i(128 + 12 * (q1y - 16 * s1y), 0, 255);
+         if (x4 + 2 < MF_W4) {
+            int pq0x = q0r[2 * (x4 + 2) + 0], pq0y = q0r[2 * (x4 + 2) + 1];
+            int pq1x = q1r[2 * (x4 + 2) + 0], pq1y = q1r[2 * (x4 + 2) + 1];
+            int ps0x = mf_round_half_away(pq0x, 16), ps0y = mf_round_half_away(pq0y, 16);
+            int ps1x = mf_round_half_away(pq1x, 16), ps1y = mf_round_half_away(pq1y, 16);
+            int pay = mf_clamp_i(2 * y4 + ps0y, 0, MF_H2 - 1);
+            int pby = mf_clamp_i(2 * y4 + ps1y, 0, MF_H2 - 1);
+            int pax = mf_clamp_i(2 * (x4 + 2) + ps0x, 0, MF_W2 - 1);
+            int pbx = mf_clamp_i(2 * (x4 + 2) + ps1x, 0, MF_W2 - 1);
+            mf_dcfetch(a->f2a + (size_t)(pay * MF_W2 + pax) * 32);
+            mf_dcfetch(a->f2b + (size_t)(pby * MF_W2 + pbx) * 32);
+            if (pay + 1 < MF_H2) mf_dcfetch(a->f2a + (size_t)((pay + 1) * MF_W2 + pax) * 32);
+            if (pby + 1 < MF_H2) mf_dcfetch(a->f2b + (size_t)((pby + 1) * MF_W2 + pbx) * 32);
+         }
          for (int dy = 0; dy < 2; dy++) {
             int y = 2 * y4 + dy;
             int ay = mf_clamp_i(y + s0y, 0, MF_H2 - 1);
@@ -915,22 +974,41 @@ mf_cv3x3_worker(int tid, void *varg)
          *(mf_hvx_uvec *)drow = v_out;
       }
 
-      /* x = 4 .. W - 8 (zero-branch interior fast path: 97% of all pixels!) */
-      for (int x = 4; x < W - 4; x += 4) {
-         HVX_Vector v_out = Q6_V_vand_VV(*(const mf_hvx_uvec *)(drow + (size_t)x * 32), v_keep);
-         const size_t xoff = (size_t)x * 32;
+      /* x = 4 .. W - 8 (aligned 3-vector sliding-window fast path: 3x fewer loads!) */
+      {
+         HVX_Vector va_p[3], va_c[3], vb_p[3], vb_c[3];
          for (int di = 0; di < 3; di++) {
-            const uint8_t *ra = ra_rows[di], *rb = rb_rows[di];
-            if (!ra) continue;
-            int k0 = di * 3;
-            HVX_Vector c0 = mf_sad4_fast(ra + xoff + 32, rb + xoff - 32, v255, v_lane0);
-            HVX_Vector c1 = mf_sad4_fast(ra + xoff,      rb + xoff,      v255, v_lane0);
-            HVX_Vector c2 = mf_sad4_fast(ra + xoff - 32, rb + xoff + 32, v255, v_lane0);
-            v_out = Q6_V_vor_VV(v_out, k0 ? Q6_V_vror_VR(c0, 128 - k0) : c0);
-            v_out = Q6_V_vor_VV(v_out, Q6_V_vror_VR(c1, 128 - (k0 + 1)));
-            v_out = Q6_V_vor_VV(v_out, Q6_V_vror_VR(c2, 128 - (k0 + 2)));
+            if (ra_rows[di]) {
+               va_p[di] = *(const mf_hvx_uvec *)(ra_rows[di]);
+               va_c[di] = *(const mf_hvx_uvec *)(ra_rows[di] + 128);
+               vb_p[di] = *(const mf_hvx_uvec *)(rb_rows[di]);
+               vb_c[di] = *(const mf_hvx_uvec *)(rb_rows[di] + 128);
+            }
          }
-         *(mf_hvx_uvec *)(drow + xoff) = v_out;
+         for (int x = 4; x < W - 4; x += 4) {
+            const size_t xoff = (size_t)x * 32;
+            HVX_Vector v_out = Q6_V_vand_VV(*(const mf_hvx_uvec *)(drow + xoff), v_keep);
+            for (int di = 0; di < 3; di++) {
+               const uint8_t *ra = ra_rows[di], *rb = rb_rows[di];
+               if (!ra) continue;
+               const HVX_Vector va_n = *(const mf_hvx_uvec *)(ra + xoff + 128);
+               const HVX_Vector vb_n = *(const mf_hvx_uvec *)(rb + xoff + 128);
+               const HVX_Vector va_r = Q6_V_valign_VVR(va_n, va_c[di], 32);
+               const HVX_Vector va_l = Q6_V_valign_VVR(va_c[di], va_p[di], 96);
+               const HVX_Vector vb_l = Q6_V_valign_VVR(vb_c[di], vb_p[di], 96);
+               const HVX_Vector vb_r = Q6_V_valign_VVR(vb_n, vb_c[di], 32);
+               int k0 = di * 3;
+               HVX_Vector c0 = mf_sad4_vec(va_r,     vb_l,     v255, v_lane0);
+               HVX_Vector c1 = mf_sad4_vec(va_c[di], vb_c[di], v255, v_lane0);
+               HVX_Vector c2 = mf_sad4_vec(va_l,     vb_r,     v255, v_lane0);
+               v_out = Q6_V_vor_VV(v_out, k0 ? Q6_V_vror_VR(c0, 128 - k0) : c0);
+               v_out = Q6_V_vor_VV(v_out, Q6_V_vror_VR(c1, 128 - (k0 + 1)));
+               v_out = Q6_V_vor_VV(v_out, Q6_V_vror_VR(c2, 128 - (k0 + 2)));
+               va_p[di] = va_c[di]; va_c[di] = va_n;
+               vb_p[di] = vb_c[di]; vb_c[di] = vb_n;
+            }
+            *(mf_hvx_uvec *)(drow + xoff) = v_out;
+         }
       }
 
       /* x = W - 4 (right border) */
@@ -964,7 +1042,7 @@ mf_stage_vtcm_w_bytes(const struct mf_stage_info *st)
    return tot;
 }
 
-static void
+static __attribute__((noinline, section(".fsr"))) void
 mf_pack_stage_weights_vtcm(const uint8_t *src_base, const struct mf_stage_info *st, uint8_t *dst_vtcm)
 {
    const uint8_t *src = src_base + st->w_off;
@@ -1223,11 +1301,34 @@ run_mf_job(struct mf_job *mj)
    if (S.slot[0].used && S.slot[0].off == 0)
       sr_w_end = (S.slot[0].size + BLK - 1) & ~(size_t)(BLK - 1);
 
-   /* Place all 8 MF stages' weights at the TOP of VTCM and MF work rings right below them
-    * so SR weights (0..~500KB) + SR rings (~500KB..~2.1MB) NEVER collide with MF (~5.3..8.0MB)! */
-   int all_fit = 0;
+   /* Place all 8 MF stages' weights at the TOP of VTCM.  The MF work rings,
+    * Level B/C scratch buffers (blk_a/blk_b) and Level B->C flow cache
+    * (q0B/q1B) all live in 1-cycle VTCM below the weights.  FSR Lite uses
+    * [0x31000000, 0x31540000) and only preserves the packed weights above that,
+    * which is fine: these buffers are scratch rebuilt every frame, while the
+    * persistent feature cache stays in DDR (or the preserved region). */
+   const size_t p2_bytes = (size_t)MF_H2 * MF_W2 * 32;
+   const size_t blka_bytes = 3 * p2_bytes;
+   const size_t blkb_bytes = 1 * p2_bytes;
+   const size_t qbytes = (size_t)MF_H4 * MF_W4 * 2 * sizeof(int16_t) * 2;
+   const size_t work_al = (max_work + BLK - 1) & ~(size_t)(BLK - 1);
+   const size_t vt_blka_off = work_al;
+   const size_t vt_blkb_off = vt_blka_off + blka_bytes;
+   const size_t vt_q_off = (vt_blkb_off + blkb_bytes + (size_t)BLK - 1) &
+                           ~(size_t)(BLK - 1);
+   const size_t vt_transient_bytes = (vt_q_off + qbytes + BLK - 1) & ~(size_t)(BLK - 1);
+
+   int all_fit = 0, vt_work = 0;
    size_t mf_w_base = 0, mf_work_base = 0;
-   if (S.vtcm_size >= sr_w_end + tot_st_w + max_work + 2 * BLK) {
+   if (S.vtcm_size >= sr_w_end + tot_st_w + vt_transient_bytes + 2 * BLK) {
+      mf_w_base = (S.vtcm_size - tot_st_w) & ~(size_t)(BLK - 1);
+      if (sr_w_end + vt_transient_bytes <= mf_w_base) {
+         mf_work_base = sr_w_end;
+         all_fit = 1;
+         vt_work = 1;
+      }
+   }
+   if (!all_fit && S.vtcm_size >= sr_w_end + tot_st_w + max_work + 2 * BLK) {
       mf_w_base = (S.vtcm_size - tot_st_w) & ~(size_t)(BLK - 1);
       mf_work_base = (mf_w_base - max_work) & ~(size_t)(BLK - 1);
       if (mf_work_base >= sr_w_end)
@@ -1277,10 +1378,16 @@ run_mf_job(struct mf_job *mj)
    }
 
    uint8_t *work_vtcm = S.vtcm + mf_work_base;
-   S.scratch_off = mf_work_base + max_work - (4 * BLK + BIAS);
+   S.scratch_off = mf_work_base + work_al - (4 * BLK + BIAS);
 
    uint8_t *blk_a = MF.blk_a;
    uint8_t *blk_b = MF.blk_b;
+   if (vt_work) {
+      blk_a = S.vtcm + mf_work_base + vt_blka_off;
+      blk_b = S.vtcm + mf_work_base + vt_blkb_off;
+      MF.q0B = (int16_t *)(S.vtcm + mf_work_base + vt_q_off);
+      MF.q1B = MF.q0B + (size_t)MF_H4 * MF_W4 * 2;
+   }
 
    /* Start 3 HVX helper threads for this frame (joined cleanly before return!) */
    static struct mf_pool pool;

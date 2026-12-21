@@ -9,6 +9,7 @@ PHDRS
     kernels PT_LOAD FLAGS(5); /* R E */
     npusr PT_LOAD FLAGS(5); /* R E */
     npusr_data PT_LOAD FLAGS(6); /* R W */
+    fsr PT_LOAD FLAGS(5); /* R E */
 }
 
 SECTIONS
@@ -16,14 +17,14 @@ SECTIONS
     . = 0x8b900000;
     .text : ALIGN(0x1000) {
         *(.text.boot)
-        *(EXCLUDE_FILE(*libnpusr_bare.a *npusr_bare.o *hmx_ops.o *nn_ops.o) .text*)
-        *(EXCLUDE_FILE(*libnpusr_bare.a *npusr_bare.o *hmx_ops.o *nn_ops.o) .rodata*)
+        *(EXCLUDE_FILE(*libnpusr_bare.a *npusr_bare.o *hmx_ops.o *nn_ops.o *fsr_lite.o) .text*)
+        *(EXCLUDE_FILE(*libnpusr_bare.a *npusr_bare.o *hmx_ops.o *nn_ops.o *fsr_lite.o) .rodata*)
     } :text
     ASSERT(SIZEOF(.text) <= 0x4000, ".text exceeds mapped 16 KB page")
 
     . = 0x8b904000;
     .data : ALIGN(0x1000) {
-        *(EXCLUDE_FILE(*libnpusr_bare.a *npusr_bare.o *hmx_ops.o *nn_ops.o) .data*)
+        *(EXCLUDE_FILE(*libnpusr_bare.a *npusr_bare.o *hmx_ops.o *nn_ops.o *fsr_lite.o) .data*)
         . = . + 0x1000;
     } :data
 
@@ -42,10 +43,17 @@ SECTIONS
     . = 0x8b950000;
     .npusr_data : ALIGN(0x1000) {
         __npusr_bss_start = .;
-        *(.data* .sdata* .bss* .sbss* COMMON)
+        *(EXCLUDE_FILE(*fsr_lite.o) .data* .sdata* .bss* .sbss* COMMON)
         __npusr_bss_end = .;
     } :npusr_data
     ASSERT(SIZEOF(.npusr_data) <= 0x10000, "npusr data/bss exceeds mapped 64 KB page")
+
+    . = 0x8b960000;
+    .fsr : ALIGN(0x1000) {
+        *(.fsr)
+        *fsr_lite.o(.text* .rodata*)
+    } :fsr
+    ASSERT(SIZEOF(.fsr) <= 0x10000, "fsr code exceeds mapped 64 KB page")
 
     /DISCARD/ : {
         *(.comment)

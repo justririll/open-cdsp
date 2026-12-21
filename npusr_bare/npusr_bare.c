@@ -190,6 +190,17 @@ void npusr_invalidate_vtcm_cache(void) {
     MF.w_cached = 0;
 }
 
+/* FSR Lite uses VTCM [0x31000000, ~0x314E4000]; MFNet keeps its packed
+ * stage weights at the top of VTCM starting at 0x31613800 for these stages.
+ * Clear SR/NN allocation state (FSR overwrites those regions) but preserve
+ * MFNet's weight cache so alternating FSR/MFNet jobs does not repack 2 MB
+ * of weights on the scalar core every frame. */
+void npusr_fsr_preserve_mf_vtcm(void) {
+    memset(S.slot, 0, sizeof S.slot);
+    S.cur_slot = -1;
+    S.work_end = 0;
+}
+
 uint32_t npusr_bare_run_sr(struct ocdsp_npusr_call *c) {
     ensure_bare_session();
     struct job job;
