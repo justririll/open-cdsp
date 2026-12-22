@@ -8,23 +8,40 @@
 
 ## Capabilities
 
-- **LLM & MoE Inference:** 4-thread HVX quantized GEMV/GEMM (`Q4_0`, `Q4_K`, `Q6_K`, `Q3_K`, `Q8`, `INT8`), exact 2-pass `INT8 HMX` prefill, batched `OPEN_CDSP_IOC_SUBMIT` / async `_START`+`_WAIT`, and on-NPU NN graph ops (`OPEN_CDSP_IOC_NN_GRAPH`).
+- **LLM & MoE Inference (`ABI 25`):**
+  - 4-thread HVX quantized GEMV/GEMM (`Q4_0`, `Q4_K`, `Q6_K`, `Q3_K`, `Q8`, `INT8`), exact 2-pass `INT8 HMX` prefill, batched `OPEN_CDSP_IOC_SUBMIT` / async `_START`+`_WAIT`, and on-NPU NN graph ops (`OPEN_CDSP_IOC_NN_GRAPH`).
+  - **Full on-NPU `Qwen4-35B-A3B` (`Q4_0` MoE + `Q4_K`/`Q6_K` dense) decode** with zero CPU `MUL_MAT`: single-ioctl MoE layer execution (`OPEN_CDSP_MOE_CACHE`), `HC_SUPER` fused RMSNorm + HyperConnection + MultiAdd (`OPEN_CDSP_HC_SUPER=1`), `MAP_HUGETLB` 2 MiB hugepage SMMU mapping (`OPEN_CDSP_MOE_HUGETLB=1`, −17% MoE cycles), cacheable WB arena (`OPEN_CDSP_WB_ARENA=1` / `OPEN_CDSP_MMAP_ARENA_WB_OFF`), and smart NPU-only worker sleep (`OPEN_CDSP_SLEEP_BARRIER=1`, `OPEN_CDSP_BARRIER_SPIN`).
+  - **Full `N=2` speculative / MTP-1 NPU offload:** zero-spill dual-token HVX kernels (`moe_down4_multi_n2`, `moe_q6k_53_multi_n2`, `moe_q40_n2`, `moe_router_half_n2`) with shared weight streaming and MoE expert deduplication (`avg_unique ≈ 12.3/16`), bit-exact greedy parity (`OPEN_CDSP_N2_VERIFY=1` `rel_l2=0`, `max_abs=0`).
 - **Real-Time Vision / Super-Resolution / Frame Generation:**
   - `OPEN_CDSP_IOC_NPUSR` — 2× Super-Resolution (HMX wavefront + 2D User DMA).
   - `OPEN_CDSP_IOC_NPUMF` — Optical Flow / Frame Generation (8-stage HMX + 4-thread HVX SAD cost volumes, MFNetV2.1 / MFNetV3).
   - `OPEN_CDSP_IOC_FSR` — FSR 4.1.2 Lite INT8 network (`960×540` and `1280×720` inputs, VTCM-fused 4-thread execution preserving resident MFNet weights).
 - **2D HVX Compositing & Rendering:** premultiplied ARGB8888 layer compositing (`oc_composite`) and 2D drawing ops (`OPEN_CDSP_NN_BLIT`, `OPEN_CDSP_NN_PAINT`).
-- **Zero-Copy Memory & Power Management:** Vulkan/GPU ↔ NPU `dma-buf` import (`OPEN_CDSP_IOC_MAP_DMABUF`), multi-client session serialization, and automatic low-power idle (`clients=0` drops NSP rail, slews Q6 PLL to `441.6 MHz`, and parks all 4 threads in `pause(#255)`).
+- **Zero-Copy Memory, Power Management & Diagnostics:** Vulkan/GPU ↔ NPU `dma-buf` import (`OPEN_CDSP_IOC_MAP_DMABUF`), cacheable WB or WC arena `mmap` with alias protection, multi-client session serialization, mailbox fault diagnostics / offline quarantine recovery, and automatic low-power idle (`clients=0` drops NSP rail, slews Q6 PLL to `441.6 MHz`, and parks all 4 threads in `pause(#255)`).
+
+---
+
+## LLM Performance (`Qwen4-35B-A3B Q4_0` on Snapdragon X Elite `x1e80100`)
+
+Measured on ASUS Vivobook S15 (`x1e80100`, `1401.6 MHz` Q6 / `980 MHz` stock bus, `ik_llama.cpp` `-t 4`, `0` CPU `MUL_MAT`, `OPEN_CDSP_WB_ARENA=1`, `OPEN_CDSP_MOE_HUGETLB=1`, `OPEN_CDSP_HC_SUPER=1`):
+
+| Mode | Throughput | Latency | Host CPU | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| `N=1` fast (`SPIN=65536`) | **`17.67 tok/s`** | `56.6 ms/tok` | `187%` | Steady-state `tg64` |
+| `N=1` ultra-low-CPU (`SPIN=512`) | **`16.90 tok/s`** | `59.2 ms/tok` | **`101%`** | ~1 CPU core active |
+| `N=2` MTP-1 (`SB=0`) | **`20.72 tok/s`** | `48.3 ms/tok` | `70.4 CPU·s` / 384 tok | `accept=96.4%`, bit-exact greedy |
+| `N=2` MTP-1 (`SPIN=65536`) | **`20.63 tok/s`** | `48.5 ms/tok` | `62.8 CPU·s` / 384 tok | Matches `SB=0` speed |
+| `N=2` MTP-1 ultra-low-CPU (`SPIN=512`) | **`19.84 tok/s`** | `50.4 ms/tok` | **`27.4 CPU·s`** / 384 tok | ~1.4 CPU cores active |
 
 ---
 
 ## Architecture
 
-- **`src/`** — Bare-metal `#![no_std]` Rust firmware for Hexagon V73 (`T0..T3` hardware threads, JTLB inline 36-bit SMMU window mapping, HVX/HMX compute kernels, and vision/SR/framegen bridges).
+- **`src/`** — Bare-metal `#![no_std]` Rust firmware for Hexagon V73 (`T0..T3` hardware threads, JTLB inline 36-bit SMMU window mapping, `.npusr` 192 KB / `.npusr_data` 128 KB / `.fsr` 64 KB, HVX/HMX compute kernels, and vision/SR/framegen bridges).
 - **`npusr_bare/`** — Freestanding Hexagon C/HVX/HMX kernels (`fsr_lite.c`, `npusr_mf.h`, `npusr_core.inc`, `nn_ops.c`, `moe.h`, `hmx_ops.S`).
 - **`driver/`** — Clean-room Linux kernel module (`open_cdsp.c`, `open_cdsp_uapi.h`, GPL-2.0) exposing `/dev/open-cdsp` and `/sys/class/misc/open-cdsp/stats`.
 - **`api/`** — Lightweight C client library (`ocdsp.h`, `ocdsp.c`).
-- **`llama/`** — Drop-in `ggml` backend hook (`open_cdsp_ggml.c`) for `llama.cpp` / `ik_llama.cpp`.
+- **`llama/`** — Drop-in `ggml` backend hooks (`open_cdsp_ggml.c`, `open_cdsp_moe.h`, `open_cdsp_wide.h`, `ik-llama-q40-stream.patch`) for `llama.cpp` / `ik_llama.cpp`.
 - **`tools/`** — `open-cdsp-ctl` (firmware/driver lifecycle), `open-cdsp-bus` (AXIM bus level switch), `open-cdsp-top` (live NPU monitor TUI/JSON), and verification utilities.
 - **`DOCS.md`** — Integration and kernel authoring guide (UAPI lifecycle, memory layouts, VTCM/TLB maps, and custom kernel instructions).
 
