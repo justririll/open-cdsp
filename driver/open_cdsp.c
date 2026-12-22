@@ -30,6 +30,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/remoteproc.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -65,7 +66,7 @@ struct open_cdsp_buf {
 };
 
 struct open_cdsp_ctx {
-	bool render_ready, hidpi, mapped;
+	bool render_ready, hidpi, mapped, released;
 	ktime_t next_render;
 	struct list_head node;
 	struct open_cdsp_bw_req bw;
@@ -353,17 +354,37 @@ static u64 transparent_huge_bytes(struct page **pages, unsigned long nr_pages)
 static u64 active_pa = CDSP_ARENA_PA;
 static void __iomem *mailbox;
 static bool mailbox_fault;
+static bool quarantine_module_held;
 
 /* An unacknowledged op may still DMA. Never recycle the mailbox or DMA
- * mappings until platform quiescence. This driver has no reset handshake.
+ * mappings until remoteproc1 is offline and all client fds are closed.
+ * Recovery is triggered explicitly via /sys/class/misc/open-cdsp/recover.
  */
 static int quarantine_mailbox(u32 op, u32 target, int ret)
 {
 	if (!mailbox_fault) {
+		u32 exc_mark = readl(mailbox + 0x618);
+		u32 exc_htid = readl(mailbox + 0x78);
+		u32 ssr = readl(mailbox + 0x54);
+		u32 elr = readl(mailbox + 0x58);
+		u32 badva = readl(mailbox + 0x5c);
+		u32 t0 = readl(mailbox + 0x600);
+		u32 t1 = readl(mailbox + 0x604);
+		u32 t2 = readl(mailbox + 0x608);
+		u32 t3 = readl(mailbox + 0x60c);
+		u32 act_op = readl(mailbox + 0x610);
+		u32 act_seq = readl(mailbox + 0x614);
+		u32 ack = readl(mailbox + 0x34);
+
 		WRITE_ONCE(mailbox_fault, true);
-		__module_get(THIS_MODULE);
-		pr_err("open_cdsp: mailbox quarantined (op=%u seq=%u err=%d); normal reboot required\n",
-		       op, target, ret);
+		if (!quarantine_module_held) {
+			__module_get(THIS_MODULE);
+			quarantine_module_held = true;
+		}
+		pr_err("open_cdsp: mailbox quarantined (op=%u seq=%u ack=%u err=%d); stop remoteproc and write 1 to recover\n",
+		       op, target, ack, ret);
+		pr_err("open_cdsp: diag active=(op=%u seq=%u) exc=(mark=0x%x htid=%u ssr=0x%x elr=0x%x badva=0x%x) thr=[0x%08x 0x%08x 0x%08x 0x%08x]\n",
+		       act_op, act_seq, exc_mark, exc_htid, ssr, elr, badva, t0, t1, t2, t3);
 	}
 	return ret;
 }
@@ -1032,7 +1053,10 @@ static int open_cdsp_release(struct inode *inode, struct file *filp)
 	kfree(ctx);
 	return 0;
 preserve:
-	/* Keep ctx on the session list: DMA refs, votes, arena and SMMU banks stay pinned. */
+	/* Keep ctx on the session list: DMA refs, votes, arena and SMMU banks stay pinned
+	 * until remoteproc is stopped and /sys/class/misc/open-cdsp/recover reclaims them.
+	 */
+	ctx->released = true;
 	mutex_unlock(&session_lock);
 	mutex_unlock(&ctx->lock);
 	return 0;
@@ -2348,8 +2372,104 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr, cha
 }
 static DEVICE_ATTR_RO(stats);
 
+static int match_rproc_child(struct device *dev, const void *data)
+{
+	return dev->class && !strcmp(dev->class->name, "remoteproc");
+}
+
+static bool cdsp_rproc_is_offline(void)
+{
+	struct device *rdev;
+	struct rproc *rproc;
+	bool offline;
+
+	if (!g_cdsp_dev)
+		return false;
+	rdev = device_find_child(g_cdsp_dev, NULL, match_rproc_child);
+	if (!rdev)
+		return false;
+	rproc = container_of(rdev, struct rproc, dev);
+	offline = READ_ONCE(rproc->state) == RPROC_OFFLINE;
+	put_device(rdev);
+	return offline;
+}
+
+static ssize_t recover_store(struct device *dev, struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct open_cdsp_ctx *ctx, *tmp;
+	struct open_cdsp_buf *obuf;
+	unsigned int reclaimed = 0;
+	int id, i;
+
+	mutex_lock(&session_lock);
+	if (!mailbox_fault) {
+		mutex_unlock(&session_lock);
+		return count;
+	}
+	list_for_each_entry(ctx, &sessions, node) {
+		if (!ctx->released) {
+			mutex_unlock(&session_lock);
+			return -EBUSY;
+		}
+	}
+	if (!cdsp_rproc_is_offline()) {
+		mutex_unlock(&session_lock);
+		return -EBUSY;
+	}
+
+	list_for_each_entry_safe(ctx, tmp, &sessions, node) {
+		if (ctx->arena_cpu) {
+			dma_free_wc(ctx->arena_dev, ctx->arena_size, ctx->arena_cpu, ctx->arena_dma);
+			banks.cb_mapped[ctx->arena_cb] -= ctx->arena_size;
+		}
+		idr_for_each_entry(&ctx->bufs, obuf, id) {
+			if (!obuf->is_phys)
+				banks.cb_mapped[obuf->cb_idx] -= obuf->size;
+			open_cdsp_free_buf(obuf);
+		}
+		idr_destroy(&ctx->bufs);
+		list_del(&ctx->node);
+		kfree(ctx);
+		reclaimed++;
+	}
+	clients = 0;
+	owner = NULL;
+	direct = NULL;
+	raw_owner = NULL;
+	inflight_ctx = NULL;
+	active_pa = CDSP_ARENA_PA;
+	hmx_ready = false;
+	cur_pll_l = 0;
+
+	for (id = 0; id < CDSP_MAX_CBS; id++) {
+		if (banks.cb_pdev[id])
+			platform_device_unregister(banks.cb_pdev[id]);
+		of_node_put(banks.cb_np[id]);
+	}
+	memset(&banks, 0, sizeof(banks));
+
+	for (i = 0; i < g_num_icc; i++)
+		icc_set_bw(g_icc_paths[i], 0, 0);
+	open_cdsp_set_nsp_boost(false);
+
+	memset_io(mailbox, 0, 0x620);
+	wmb();
+	WRITE_ONCE(mailbox_fault, false);
+	if (quarantine_module_held) {
+		quarantine_module_held = false;
+		module_put(THIS_MODULE);
+	}
+	mutex_unlock(&session_lock);
+	pr_info("open_cdsp: quarantine cleared after remoteproc offline (%u contexts reclaimed)\n",
+		reclaimed);
+	return count;
+}
+static DEVICE_ATTR_WO(recover);
+
 static struct attribute *open_cdsp_attrs[] = {
 	&dev_attr_stats.attr,
+	&dev_attr_recover.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(open_cdsp);

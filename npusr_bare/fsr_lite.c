@@ -256,20 +256,31 @@ static inline volatile uint32_t *fsr_lock(void) {
     return (volatile uint32_t *)(uintptr_t)FSR_LOCK_ADDR;
 }
 #ifndef FSR_TRACE
-#define FSR_TRACE 0
+#define FSR_TRACE 1
 #endif
+/* Uncached mailbox diagnostic words for T0..T3 (0x8b904600..0x8b90460F):
+ * packed as (row << 16) | (sub << 8) | (lockst << 4) | dma. */
+#define FSR_MBOX_DIAG_ADDR 0x8b904600u
+static inline void fsr_diag_publish(uint32_t t) {
+    struct fsr_shared *sh = fsr_sh();
+    uint32_t packed = ((sh->row[t] & 0xFFFFu) << 16) |
+                      ((sh->sub[t] & 0xFFu) << 8) |
+                      ((sh->lockst[t] & 0xFu) << 4) |
+                      (sh->dma[t] & 0xFu);
+    ((volatile uint32_t *)(uintptr_t)FSR_MBOX_DIAG_ADDR)[t] = packed;
+}
 #if FSR_TRACE
 static inline void fsr_mark(uint32_t v) {
     uint32_t t = fsr_htid();
-    if (t < 4) fsr_sh()->sub[t] = v;
+    if (t < 4) { fsr_sh()->sub[t] = v; fsr_diag_publish(t); }
 }
 static inline void fsr_mark_row(uint32_t r, uint32_t v) {
     uint32_t t = fsr_htid();
-    if (t < 4) { fsr_sh()->row[t] = r; fsr_sh()->sub[t] = v; }
+    if (t < 4) { fsr_sh()->row[t] = r; fsr_sh()->sub[t] = v; fsr_diag_publish(t); }
 }
 static inline void fsr_mark_dma(uint32_t v) {
     uint32_t t = fsr_htid();
-    if (t < 4) fsr_sh()->dma[t] = v;
+    if (t < 4) { fsr_sh()->dma[t] = v; fsr_diag_publish(t); }
 }
 #else
 static inline void fsr_mark(uint32_t v) { (void)v; }
@@ -280,23 +291,23 @@ static inline void fsr_mark_dma(uint32_t v) { (void)v; }
 static inline void fsr_hmx_lock(void) {
 #if FSR_TRACE
     uint32_t t = fsr_htid();
-    if (t < 4) fsr_sh()->lockst[t] = 1;
+    if (t < 4) { fsr_sh()->lockst[t] = 1; fsr_diag_publish(t); }
 #endif
     while (__atomic_exchange_n(fsr_lock(), 1u, __ATOMIC_ACQUIRE) != 0u)
         asm volatile("pause(#16)" ::: "memory");
 #if FSR_TRACE
-    if (t < 4) fsr_sh()->lockst[t] = 2;
+    if (t < 4) { fsr_sh()->lockst[t] = 2; fsr_diag_publish(t); }
 #endif
 }
 static inline void fsr_hmx_unlock(void) {
 #if FSR_TRACE
     uint32_t t = fsr_htid();
-    if (t < 4) fsr_sh()->lockst[t] = 3;
+    if (t < 4) { fsr_sh()->lockst[t] = 3; fsr_diag_publish(t); }
 #endif
     __atomic_exchange_n(fsr_lock(), 0u, __ATOMIC_RELEASE);
     asm volatile("syncht" ::: "memory");
 #if FSR_TRACE
-    if (t < 4) fsr_sh()->lockst[t] = 0;
+    if (t < 4) { fsr_sh()->lockst[t] = 0; fsr_diag_publish(t); }
 #endif
 }
 

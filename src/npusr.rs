@@ -343,6 +343,9 @@ pub(crate) unsafe fn run_fsr_cmd() -> (u32, u32) {
         let scr_hi = read_volatile(m.add(10));
         let scr_len = read_volatile(m.add(11));
         let flags = read_volatile(m.add(12));
+        let diag = (TELEM_ADDR + 0x600) as *mut u32;
+        write_volatile(diag.add(4), 40);
+        write_volatile(diag.add(5), in_len);
 
         let mut slot = 0u32;
         let in_va = map_buf(in_lo, in_hi, in_len, CACHE_NONE_SHARED, &mut slot);
@@ -420,6 +423,7 @@ pub(crate) unsafe fn run_fsr_cmd() -> (u32, u32) {
         for i in 0..8 {
             write_volatile(res.add(1 + i), call.phases[i]);
         }
+        write_volatile(diag.add(4), 0);
         syncht();
         (if err != 0 { err } else { call.err }, call.usecs as u32)
     }
