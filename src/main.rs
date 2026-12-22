@@ -292,10 +292,10 @@ unsafe fn exec_cmd(
             }
             CMD_MAP_WINDOW => {
                 // Map a 4 MB (bit31=0) or 16 MB (bit31=1) 38-bit physical RAM chunk into VA 0x4000_0000+.
-                // a0 = pa_lo (aligned), a1 = pa_hi, a2 = slot (0..47 -> TLB slots 16..63) | (bit31 ? 16MB : 4MB).
+                // a0 = pa_lo (aligned), a1 = pa_hi, a2 = slot (0..45 -> TLB slots 18..63) | (bit31 ? 16MB : 4MB).
                 let is_16m = (a2 & 0x8000_0000) != 0;
                 let slot = a2 & 0x3F;
-                if slot >= 48 {
+                if slot >= DYN_TLB_SLOTS {
                     (0xDEAD_0018, slot)
                 } else {
                     let (va, psz) = if is_16m {
@@ -304,11 +304,11 @@ unsafe fn exec_cmd(
                         (0x4000_0000u32 + (slot << 22), PAGE_4M)
                     };
                     let (hi, lo) = make_tlb_pa(va, a0, a1, psz, 0x7, CACHE_L1_L2_WB);
-                    tlbw(16 + slot, hi, lo);
+                    tlbw(DYN_TLB_BASE + slot, hi, lo);
                     isync();
                     // dmtlbsynch so User DMA sees the new JTLB slot
                     dma_tlb_sync();
-                    (va, 16 + slot)
+                    (va, DYN_TLB_BASE + slot)
                 }
             }
             CMD_DCACHE_INV => {
@@ -1035,7 +1035,7 @@ extern "C" fn rust_main() -> ! {
 
         let t = TELEM_ADDR as *mut Telemetry;
         write_volatile(&raw mut (*t).magic, MAGIC_CDSP);
-        write_volatile(&raw mut (*t).version, 24);
+        write_volatile(&raw mut (*t).version, 25);
         write_volatile(&raw mut (*t).htid, htid);
         write_volatile(&raw mut (*t).rev, rev);
         write_volatile(&raw mut (*t).syscfg, syscfg);

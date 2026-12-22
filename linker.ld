@@ -37,18 +37,21 @@ SECTIONS
         *npusr_bare.o(.text* .rodata*)
         *hmx_ops.o(.text* .rodata*)
         *nn_ops.o(.text* .rodata*)
+        *(.npusr_rust .npusr_rust.*)
+        *(.npusr_rodata .npusr_rodata.*)
     } :npusr
-    ASSERT(SIZEOF(.npusr) <= 0x20000, "npusr code exceeds mapped 128 KB pages")
+    ASSERT(SIZEOF(.npusr) <= 0x30000, "npusr code exceeds mapped 192 KB pages")
 
-    . = 0x8b950000;
+    . = 0x8b960000;
     .npusr_data : ALIGN(0x1000) {
+        *(.got .got.plt .got.*)
         __npusr_bss_start = .;
         *(EXCLUDE_FILE(*fsr_lite.o) .data* .sdata* .bss* .sbss* COMMON)
         __npusr_bss_end = .;
     } :npusr_data
-    ASSERT(SIZEOF(.npusr_data) <= 0x10000, "npusr data/bss exceeds mapped 64 KB page")
+    ASSERT(SIZEOF(.npusr_data) <= 0x20000, "npusr data/bss exceeds mapped 128 KB pages")
 
-    . = 0x8b960000;
+    . = 0x8b980000;
     .fsr : ALIGN(0x1000) {
         *(.fsr)
         *fsr_lite.o(.text* .rodata*)

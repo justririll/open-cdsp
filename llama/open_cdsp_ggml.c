@@ -41,30 +41,74 @@
 
 static uint32_t g_sleep_gen = 0;
 static uint32_t g_sleep_arrived = 0;
+static uint32_t g_sleep_waiters = 0;
+static int g_npu_active = 0;
 static int g_use_sleep_barrier = -1;
+static int g_sleep_lat_fd = -1;
+static int g_sleep_spin = 512;
+static int g_sleep_spin_npu = 0;
+
+int open_cdsp_sleep_barrier_cfg(void);
+int open_cdsp_sleep_barrier_cfg(void) {
+    if (g_use_sleep_barrier < 0) {
+        const char *e = getenv("OPEN_CDSP_SLEEP_BARRIER");
+        g_use_sleep_barrier = (e && e[0] == '1') ? 1 : 0;
+        const char *sp = getenv("OPEN_CDSP_BARRIER_SPIN");
+        if (sp && sp[0]) {
+            int v = atoi(sp);
+            if (v >= 0) g_sleep_spin = v;
+        }
+        const char *spn = getenv("OPEN_CDSP_BARRIER_SPIN_NPU");
+        if (spn && spn[0]) {
+            int v = atoi(spn);
+            if (v >= 0) g_sleep_spin_npu = v;
+        }
+        if (g_use_sleep_barrier) {
+            /* Keep CPUs out of deep idle: its 500 us exit latency would
+             * otherwise dominate every short wait of the worker team. */
+            g_sleep_lat_fd = open("/dev/cpu_dma_latency", O_WRONLY | O_CLOEXEC);
+            if (g_sleep_lat_fd >= 0) {
+                int32_t lat = 20;
+                if (write(g_sleep_lat_fd, &lat, sizeof(lat)) != (ssize_t)sizeof(lat)) {
+                    close(g_sleep_lat_fd);
+                    g_sleep_lat_fd = -1;
+                }
+            }
+        }
+    }
+    return g_use_sleep_barrier;
+}
 
 void open_cdsp_sleep_barrier(int ith, int nth);
 void open_cdsp_sleep_barrier(int ith, int nth) {
     (void)ith;
     if (nth <= 1) return;
-    if (g_use_sleep_barrier < 0) {
-        const char *e = getenv("OPEN_CDSP_SLEEP_BARRIER");
-        g_use_sleep_barrier = (e && e[0] == '1') ? 1 : 0;
-    }
+    if (g_use_sleep_barrier < 0) open_cdsp_sleep_barrier_cfg();
     uint32_t gen = __atomic_load_n(&g_sleep_gen, __ATOMIC_ACQUIRE);
     if (__atomic_add_fetch(&g_sleep_arrived, 1, __ATOMIC_ACQ_REL) == (uint32_t)nth) {
         __atomic_store_n(&g_sleep_arrived, 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_sleep_gen, gen + 1, __ATOMIC_RELEASE);
-        if (g_use_sleep_barrier)
+        __atomic_store_n(&g_sleep_gen, gen + 1, __ATOMIC_SEQ_CST);
+        if (g_use_sleep_barrier &&
+            __atomic_load_n(&g_sleep_waiters, __ATOMIC_SEQ_CST) != 0)
             syscall(SYS_futex, &g_sleep_gen, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
-    } else {
-        while (__atomic_load_n(&g_sleep_gen, __ATOMIC_ACQUIRE) == gen) {
-            if (g_use_sleep_barrier)
-                syscall(SYS_futex, &g_sleep_gen, FUTEX_WAIT_PRIVATE, gen, NULL, NULL, 0);
-            else
-                __asm__ __volatile__("yield" ::: "memory");
-        }
+        return;
     }
+    if (!g_use_sleep_barrier) {
+        while (__atomic_load_n(&g_sleep_gen, __ATOMIC_ACQUIRE) == gen)
+            __asm__ __volatile__("yield" ::: "memory");
+        return;
+    }
+    int npu = __atomic_load_n(&g_npu_active, __ATOMIC_RELAXED) != 0;
+    int spin = npu ? g_sleep_spin_npu : g_sleep_spin;
+    for (int i = 0; i < spin; i++) {
+        if (__atomic_load_n(&g_sleep_gen, __ATOMIC_ACQUIRE) != gen)
+            return;
+        __asm__ __volatile__("isb" ::: "memory");
+    }
+    __atomic_add_fetch(&g_sleep_waiters, 1, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&g_sleep_gen, __ATOMIC_ACQUIRE) == gen)
+        syscall(SYS_futex, &g_sleep_gen, FUTEX_WAIT_PRIVATE, gen, NULL, NULL, 0);
+    __atomic_sub_fetch(&g_sleep_waiters, 1, __ATOMIC_RELEASE);
 }
 
 #if __has_include("open_cdsp_uapi.h")
@@ -74,6 +118,7 @@ void open_cdsp_sleep_barrier(int ith, int nth) {
 #define OPEN_CDSP_IOC_MAGIC      'C'
 #define OPEN_CDSP_MMAP_MBOX_OFF  0x00000ULL
 #define OPEN_CDSP_MMAP_ARENA_OFF 0x10000ULL
+#define OPEN_CDSP_MMAP_ARENA_WB_OFF 0x20000ULL
 
 struct open_cdsp_bw_req {
     uint32_t avg_kbps;
@@ -251,6 +296,42 @@ typedef struct {
 static int                g_inited = 0;   /* 0 = uninit, 1 = ok, -1 = disabled/failed */
 static pthread_mutex_t    g_init_mu = PTHREAD_MUTEX_INITIALIZER;
 static int                g_fd = -1;
+static inline void open_cdsp_npu_enter(void) {
+    __atomic_add_fetch(&g_npu_active, 1, __ATOMIC_RELAXED);
+}
+static inline void open_cdsp_npu_exit(void) {
+    __atomic_sub_fetch(&g_npu_active, 1, __ATOMIC_RELEASE);
+}
+static int open_cdsp_npu_ioctl(unsigned long req, void *arg) {
+    int rc;
+    open_cdsp_npu_enter();
+    rc = ioctl(g_fd, req, arg);
+    open_cdsp_npu_exit();
+    return rc;
+}
+static int n2_verify_env = -1;
+static int n2_verify_on(void) {
+    if (n2_verify_env < 0) {
+        const char *e = getenv("OPEN_CDSP_N2_VERIFY");
+        n2_verify_env = e && e[0] == '1';
+    }
+    return n2_verify_env;
+}
+static uint64_t n2v_dense_calls, n2v_hc_calls, n2v_hc_super_calls, n2v_moe_calls;
+static double n2v_dense_err, n2v_dense_norm, n2v_dense_max;
+static double n2v_hc_err, n2v_hc_norm, n2v_hc_max;
+static double n2v_moe_err, n2v_moe_norm, n2v_moe_max;
+static inline void n2v_add(double *err, double *norm, double *maxv,
+                           const float *got, const float *ref, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        double d = (double)got[i] - (double)ref[i];
+        *err += d * d;
+        *norm += (double)ref[i] * (double)ref[i];
+        double a = fabs(d);
+        if (a > *maxv) *maxv = a;
+    }
+}
+
 static volatile uint32_t *g_mb = NULL;
 static uint8_t           *g_arena = NULL;
 static int                g_prefill_en = 1;
@@ -429,6 +510,7 @@ static struct ocdsp_moe_index moe_index;
 static struct open_cdsp_moe moe_layers[40];
 static uintptr_t moe_bases[40];
 static unsigned long long moe_calls, moe_cycles;
+static unsigned long long moe_uniq_sum, moe_uniq_calls;
 static int moe_fd = -1, moe_disabled;
 
 static int moe_source_matches(const struct ggml_tensor *w, uint64_t offset) {
@@ -468,6 +550,12 @@ static int moe_load_layer(const struct ggml_tensor *const w[8]) {
         int model = open(src,O_RDONLY|O_CLOEXEC);
         int fd = open(path,O_RDONLY|O_CLOEXEC);
         int rc = ocdsp_moe_index_read(fd,model,&moe_index);
+        const char *thp = getenv("OPEN_CDSP_MOE_THP");
+        const char *huge = getenv("OPEN_CDSP_MOE_HUGETLB");
+        if ((thp && thp[0] == '1') || (huge && huge[0] == '1')) {
+            if (model >= 0) posix_fadvise(model, 0, 0, POSIX_FADV_DONTNEED);
+            if (fd >= 0) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        }
         if (model >= 0) close(model);
         if (rc) { if (fd >= 0) close(fd); return -1; }
         moe_fd = fd;
@@ -484,8 +572,13 @@ static int moe_load_layer(const struct ggml_tensor *const w[8]) {
             (!moe_bases[l] && !moe_source_matches(w[j],off))) return -1;
     }
     if (!moe_bases[l]) {
-        size_t avail = get_mem_available_bytes();
-        if (avail && avail < (2048ULL<<20)) return -1;
+        const char *huge = getenv("OPEN_CDSP_MOE_HUGETLB");
+        int use_huge = huge && huge[0] == '1' &&
+                       ocdsp_moe_huge_free_bytes() >= (444ULL<<20);
+        if (!use_huge) {
+            size_t avail = get_mem_available_bytes();
+            if (avail && avail < (2048ULL<<20)) return -1;
+        }
         if (ocdsp_moe_pin(g_fd,moe_fd,&moe_index,l,moe_layers+l)) return -1;
         moe_bases[l] = base;
     }
@@ -542,7 +635,7 @@ static void moe_replay(const float *act) {
         }
         memset(g_arena+cmd.output+8192,0,128);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        if (ioctl(g_fd,OPEN_CDSP_IOC_MOE,&cmd)) return;
+        if (open_cdsp_npu_ioctl(OPEN_CDSP_IOC_MOE, &cmd)) return;
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         memcpy(&replay[mode],g_arena+cmd.output+8192,sizeof(trace));
         if (replay[mode].magic!=trace.magic || memcmp(cmd.experts,moe_routes,32)) return;
@@ -575,7 +668,7 @@ static void moe_down_errors(const float *cpu) {
     memset(g_arena+cmd.input+8192,0,8192);
     memcpy(g_arena+cmd.input+16384,cpu,65536);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    replay_ready=!ioctl(g_fd,OPEN_CDSP_IOC_MOE,&cmd) && !memcmp(cmd.experts,moe_routes,32);
+    replay_ready=!open_cdsp_npu_ioctl(OPEN_CDSP_IOC_MOE, &cmd) && !memcmp(cmd.experts,moe_routes,32);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (!replay_ready) return;
     memcpy(routed_ref,g_arena+cmd.output,8192);
@@ -673,29 +766,78 @@ void open_cdsp_verify_stage(const struct ggml_tensor *node, int stage) {
             !memcmp(cpu,dsp,n*sizeof(float)));
 }
 
+#ifdef OPEN_CDSP_IOC_MOE
+static void moe_n2_verify(struct open_cdsp_moe *m, const struct ggml_tensor *mx,
+                          const float *result) {
+    unsigned saved_q6 = m->shared_q6 & 1u;
+    for (int t = 0; t < 2; t++) {
+        struct open_cdsp_moe m1 = *m;
+        m1.shared_q6 = saved_q6;
+        memcpy(g_arena + m->input, (const char *)mx->data + (size_t)t * 2048 * 4, 2048 * 4);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        int rc = open_cdsp_npu_ioctl(OPEN_CDSP_IOC_MOE, &m1);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (rc) {
+            fprintf(stderr, "N2_VERIFY MOE edge=%s t=%d rc=%d\n", mx->name, t, rc);
+            return;
+        }
+        n2v_add(&n2v_moe_err, &n2v_moe_norm, &n2v_moe_max,
+                (const float *)(g_arena + m->output), result + (size_t)t * 2048, 2048);
+    }
+    n2v_moe_calls++;
+}
+#endif
+
 int open_cdsp_moe_layer(struct ggml_tensor *const *n, float *result);
 int open_cdsp_moe_layer(struct ggml_tensor *const *n, float *result) {
 #ifdef OPEN_CDSP_IOC_MOE
     if (moe_disabled) return -1;
+    /* Layout A (N=1 fused shared gate): 19 nodes, result n[18].
+     * Layout B (N=2 unfused sigmoid+mul): 20 nodes, result n[19]. */
+    const int layout_b = n[17]->op != GGML_OP_FUSED_MUL_UNARY;
+    const struct ggml_tensor *result_node = layout_b ? n[19] : n[18];
     const struct ggml_tensor *weights[8] = {
         n[11]->src[0], n[11]->src[1], n[12]->src[0], n[0]->src[0],
-        n[14]->src[0], n[15]->src[0], n[15]->src[1], n[16]->src[0]
+        layout_b ? n[16]->src[0] : n[14]->src[0],
+        layout_b ? n[14]->src[0] : n[15]->src[0],
+        layout_b ? n[14]->src[1] : n[15]->src[1],
+        layout_b ? n[15]->src[0] : n[16]->src[0]
     };
     for (unsigned j=0;j<8;j++) if (!weights[j]) return -1;
+    unsigned wl = 0;
+    int wl_end = 0;
+    if (sscanf(weights[0]->name,"blk.%u.ffn_up_exps.weight%n",&wl,&wl_end) == 1 &&
+        wl_end && !weights[0]->name[wl_end] && wl >= 40) {
+        /* MTP draft models carry their own block 40. Do not poison the
+         * target model's MoE disable flag with a draft-only failure. */
+        return -1;
+    }
     int layer = moe_load_layer(weights);
     if (layer >= 0) {
         struct open_cdsp_moe *m = &moe_layers[layer];
-        const int tracing=getenv("OPEN_CDSP_MOE_TRACE") && getenv("OPEN_CDSP_MOE_VERIFY");
+        const struct ggml_tensor *mx = n[0]->src[1];
+        const int nrows = mx ? (int)ggml_nrows(mx) : 0;
+        if (!mx || mx->type != GGML_TYPE_F32 || mx->ne[0] != 2048 ||
+            (nrows != 1 && nrows != 2) || mx->ne[2] != 1 || mx->ne[3] != 1 ||
+            !ggml_is_contiguous(mx) || ggml_nrows(result_node) != nrows ||
+            result_node->type != GGML_TYPE_F32 || result_node->ne[0] != 2048 ||
+            ggml_nelements(result_node) != 2048*nrows ||
+            !ggml_is_contiguous(result_node)) return -1;
+        const size_t io_bytes = (size_t)8192 * nrows;
+        const unsigned saved_q6 = m->shared_q6;
+        m->shared_q6 = (saved_q6 & 1u) | (nrows == 2 ? 2u : 0u);
+        const int tracing = nrows == 1 && getenv("OPEN_CDSP_MOE_TRACE") && getenv("OPEN_CDSP_MOE_VERIFY");
         m->input = tracing ? 128 : CDSP_X_OFF;
         trace.magic=0;
         if (tracing) memset(g_arena+CDSP_Y_OFF+8192,0,128);
         m->output = CDSP_Y_OFF;
         memcpy(&m->limit,n[11]->op_params+1,sizeof(m->limit));
         uint64_t mt0 = token_stats_enabled() ? token_now_ns() : 0;
-        memcpy(g_arena+m->input,n[0]->src[1]->data,8192);
+        memcpy(g_arena+m->input,mx->data,io_bytes);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         uint64_t mt1 = token_stats_enabled() ? token_now_ns() : 0;
-        int mrc = ioctl(g_fd,OPEN_CDSP_IOC_MOE,m);
+        int mrc = open_cdsp_npu_ioctl(OPEN_CDSP_IOC_MOE, m);
+        m->shared_q6 = saved_q6;
         uint64_t mt2 = token_stats_enabled() ? token_now_ns() : 0;
         if (token_stats_enabled()) {
             stat_calls[ST_MOE]++;
@@ -708,8 +850,13 @@ int open_cdsp_moe_layer(struct ggml_tensor *const *n, float *result) {
         if (!mrc) {
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
             uint64_t mt3 = token_stats_enabled() ? token_now_ns() : 0;
-            memcpy(result,g_arena+m->output,8192);
+            memcpy(result,g_arena+m->output,io_bytes);
             if (token_stats_enabled()) stat_copy_ns[ST_MOE] += token_now_ns() - mt3;
+            if (nrows == 2) {
+                moe_uniq_sum += m->uniq;
+                moe_uniq_calls++;
+                if (n2_verify_on()) moe_n2_verify(m, mx, result);
+            }
             if (tracing) {
                 replay_cmd=*m;
                 memcpy(replay_input,n[0]->src[1]->data,8192);
@@ -749,10 +896,14 @@ static unsigned long long dense_calls[2], dense_cycles[2];
 
 static int dense_k_supported(const struct ggml_tensor *w, const struct ggml_tensor *x,
                              const struct ggml_tensor *y) {
+    int nr = (int)ggml_nrows(x);
     return dense_k_enabled && (w->type==GGML_TYPE_Q4_K || w->type==GGML_TYPE_Q6_K) &&
         w->ne[0]==2048 && w->ne[1]>=4096 && w->ne[1]<=16384 && !(w->ne[1]%512) &&
+        w->ne[2]==1 && w->ne[3]==1 &&
         ggml_nelements(w)==2048*w->ne[1] && x->type==GGML_TYPE_F32 && x->ne[0]==2048 &&
-        ggml_nelements(x)==2048 && y->type==GGML_TYPE_F32 && y->ne[0]==w->ne[1] && ggml_nelements(y)==w->ne[1] &&
+        (nr==1 || nr==2) && x->ne[1]==nr && x->ne[2]==1 && x->ne[3]==1 &&
+        ggml_nelements(x)==2048*nr && y->type==GGML_TYPE_F32 && y->ne[0]==w->ne[1] &&
+        y->ne[1]==nr && y->ne[2]==1 && y->ne[3]==1 && ggml_nelements(y)==w->ne[1]*nr &&
         ggml_is_contiguous(w) && ggml_is_contiguous(x) && ggml_is_contiguous(y);
 }
 
@@ -760,6 +911,8 @@ static int dense_k_run(const struct ggml_tensor *w, const struct ggml_tensor *x,
                        struct ggml_tensor *y, struct ggml_tensor *next) {
     const void *second=next ? next->src[0]->data : NULL;
     uint32_t first=w->ne[1], rows=first+(next ? next->ne[0] : 0), q6=w->type==GGML_TYPE_Q6_K;
+    int nr = (int)ggml_nrows(x);
+    if (nr != 1 && nr != 2) return -1;
     uint32_t fmt=q6 && dense_packed ? 9 : q6;
     uint32_t tile=fmt==9 ? 868352 : q6 ? 1130496 : 606208, bytes=rows/512*tile;
     unsigned i=0;
@@ -799,17 +952,23 @@ static int dense_k_run(const struct ggml_tensor *w, const struct ggml_tensor *x,
     }
     struct open_cdsp_graph graph={.count=1};
     graph.nodes[0].u.nn=(struct open_cdsp_nn_op){
-        .op=OPEN_CDSP_NN_DENSE_K,.count=2048,.n=rows,.aux0=fmt,
+        .op=OPEN_CDSP_NN_DENSE_K,.count=2048,.n=rows,
+        .aux0=fmt | (nr==2 ? 32u : 0u),
         .bufs={{.handle=dense_cache[i].handle,.len=bytes},
-               {.offset=CDSP_X_OFF,.len=8192},{.offset=CDSP_Y_OFF,.len=rows*4}}};
+               {.offset=CDSP_X_OFF,.len=(uint32_t)(8192*nr)},
+               {.offset=CDSP_Y_OFF,.len=(uint32_t)(rows*4*nr)}}};
     uint64_t dt0 = token_stats_enabled() ? token_now_ns() : 0;
-    memcpy(g_arena+CDSP_X_OFF,x->data,8192);
+    memcpy(g_arena+CDSP_X_OFF,x->data,(size_t)8192*nr);
     uint64_t dt1 = token_stats_enabled() ? token_now_ns() : 0;
-    int drc = ioctl(g_fd,OPEN_CDSP_IOC_NN_GRAPH,&graph);
+    int drc = open_cdsp_npu_ioctl(OPEN_CDSP_IOC_NN_GRAPH, &graph);
     uint64_t dt2 = token_stats_enabled() ? token_now_ns() : 0;
     if (drc || graph.completed!=1) return -1;
-    memcpy(y->data,g_arena+CDSP_Y_OFF,first*4);
-    if (next) memcpy(next->data,g_arena+CDSP_Y_OFF+first*4,(rows-first)*4);
+    for (int t=0;t<nr;t++) {
+        memcpy((char *)y->data+(size_t)t*first*4,
+               g_arena+CDSP_Y_OFF+(size_t)t*rows*4,first*4);
+        if (next) memcpy((char *)next->data+(size_t)t*(rows-first)*4,
+                         g_arena+CDSP_Y_OFF+(size_t)t*rows*4+first*4,(rows-first)*4);
+    }
     if (token_stats_enabled()) {
         uint64_t dt3 = token_now_ns();
         stat_calls[ST_DENSE_K]++;
@@ -1129,6 +1288,244 @@ static void hc_verify_run(const struct ggml_tensor *down,
 }
 #endif
 
+static int hc_super_verify_left = -1;
+static void hc_super_verify_run(const struct ggml_tensor *rn,
+                                const struct ggml_tensor *down,
+                                const struct ggml_tensor *inject,
+                                float sc, float bi, enum ggml_unary_op uop,
+                                const struct ggml_tensor *up,
+                                const struct ggml_tensor *mixed) {
+    const float *hin = rn->src[0]->data;
+    const float *wn = rn->src[1]->data;
+    const float *xn = rn->data;
+    int ng = rn->op_params[1];
+    int ne0 = 8192 / ng;
+    int nm = (int)mixed->ne[0];
+    int nadd = 8192 / nm;
+    float eps, mix_scale;
+    memcpy(&eps, rn->op_params, 4);
+    memcpy(&mix_scale, (const char *)mixed->op_params + 4, 4);
+    float *xref = malloc(8192 * sizeof(float));
+    float *di = malloc(260 * sizeof(float));
+    float *rank = malloc(256 * sizeof(float));
+    float *refup = malloc(8192 * sizeof(float));
+    float *mref = malloc((size_t)nm * sizeof(float));
+    if (!xref || !di || !rank || !refup || !mref) {
+        free(xref); free(di); free(rank); free(refup); free(mref);
+        return;
+    }
+    double xerr = 0, xnorm = 0, rankerr = 0, ranknorm = 0;
+    for (int g = 0; g < ng; g++) {
+        double sum = 0;
+        for (int j = 0; j < ne0; j++) {
+            float v = hin[g * ne0 + j];
+            sum += (double)(v * v);
+        }
+        float d = (float)(sum / ne0) + eps;
+        float scale = 1.0f / sqrtf(d);
+        for (int j = 0; j < ne0; j++) {
+            int idx = g * ne0 + j;
+            xref[idx] = (scale * wn[idx]) * hin[idx];
+            double dx = (double)xn[idx] - xref[idx];
+            xerr += dx * dx;
+            xnorm += (double)xref[idx] * xref[idx];
+        }
+    }
+    int dtype = down->src[0]->type == GGML_TYPE_Q6_K ? 14 : 12;
+    int itype = inject->src[0]->type == GGML_TYPE_Q6_K ? 14 : 12;
+    int utype = up->src[0]->type == GGML_TYPE_Q6_K ? 14 : 12;
+    hc_ref_gemv(down->src[0]->data, dtype, 8192, 256, xn, di);
+    hc_ref_gemv(inject->src[0]->data, itype, 8192, 4, xn, di + 256);
+    for (int i = 0; i < 256; i++) {
+        float v = di[i] * sc + bi;
+        rank[i] = uop == GGML_UNARY_OP_SILU ? v / (1.f + expf(-v)) : 1.f / (1.f + expf(-v));
+        double dr = (double)hc_super_rank[i] - rank[i];
+        rankerr += dr * dr;
+        ranknorm += (double)rank[i] * rank[i];
+    }
+    hc_ref_gemv(up->src[0]->data, utype, 256, 8192, hc_super_rank, refup);
+    for (int j = 0; j < nm; j++) {
+        double acc = 0;
+        for (int r = 0; r < nadd; r++) {
+            double g = refup[r * nm + j];
+            double u = xn[r * nm + j];
+            acc += u / (1.0 + exp(-g));
+        }
+        mref[j] = (float)(mix_scale * acc);
+    }
+    const float *got = mixed->data;
+    double err = 0, norm = 0, maxd = 0;
+    for (int j = 0; j < nm; j++) {
+        double d = (double)got[j] - mref[j];
+        err += d * d;
+        norm += (double)mref[j] * mref[j];
+        if (fabs(d) > maxd) maxd = fabs(d);
+    }
+    double ierr = 0, inorm = 0;
+    const float *igot = inject->data;
+    for (int i = 0; i < 4; i++) {
+        double d = (double)igot[i] - di[256 + i];
+        ierr += d * d;
+        inorm += (double)di[256 + i] * di[256 + i];
+    }
+    double l2sq = norm > 0 ? err / norm : -1.0;
+    double xl2 = xnorm > 0 ? xerr / xnorm : -1.0;
+    double rl2 = ranknorm > 0 ? rankerr / ranknorm : -1.0;
+    fprintf(stderr, "HC_SUPER_VERIFY %s mix_rel_l2sq=%.9g mix_rel_l2=%.9g mix_max=%.6g "
+            "inj_rel_l2sq=%.9g inj_rel_l2=%.9g x_rel_l2=%.9g rank_rel_l2=%.9g\n",
+            up->src[0]->name, l2sq, l2sq > 0 ? sqrt(l2sq) : -1.0, maxd,
+            inorm > 0 ? ierr / inorm : -1.0,
+            inorm > 0 ? sqrt(ierr / inorm) : -1.0,
+            xl2 > 0 ? sqrt(xl2) : -1.0,
+            rl2 > 0 ? sqrt(rl2) : -1.0);
+    free(xref); free(di); free(rank); free(refup); free(mref);
+}
+
+int open_cdsp_hc_super_try(const struct ggml_cgraph *cgraph, int i, int *last);
+int open_cdsp_hc_super_try(const struct ggml_cgraph *cgraph, int i, int *last) {
+#if defined(OPEN_CDSP_FEATURE_HC_FUSED) && defined(OPEN_CDSP_FEATURE_DENSE_WIDE)
+    static int super_env = -1;
+    if (super_env < 0) {
+        const char *e = getenv("OPEN_CDSP_HC_SUPER");
+        super_env = e && e[0] == '1';
+        const char *hv = getenv("OPEN_CDSP_HC_SUPER_VERIFY");
+        hc_super_verify_left = hv && hv[0] && hv[0] != '0' ?
+            (atoi(hv) > 0 ? atoi(hv) : 1) : 0;
+        hc_super_dump = hc_super_verify_left > 0;
+    }
+    if (!super_env || !cgraph || !last || i < 0 || i >= cgraph->n_nodes) return 0;
+    if (!hc_fused_enabled) {
+        if (open_cdsp_init() != 0) return 0;
+        if (!hc_fused_enabled) return 0;
+    }
+    const int N = cgraph->n_nodes;
+    struct ggml_tensor *rn = cgraph->nodes[i];
+    const int nr = rn ? (int)ggml_nrows(rn) : 0;
+    if (!rn || rn->op != GGML_OP_FUSED_RMS_NORM || rn->type != GGML_TYPE_F32 ||
+        (nr != 1 && nr != 2) || rn->ne[1] != nr || rn->ne[2] != 1 || rn->ne[3] != 1 ||
+        !ggml_is_contiguous(rn) ||
+        rn->ne[0] != 8192 || ggml_nelements(rn) != 8192*nr ||
+        !rn->src[0] || !rn->src[1]) { hc_dbg("super-rn", rn); return 0; }
+    const struct ggml_tensor *hin = rn->src[0];
+    const struct ggml_tensor *wn = rn->src[1];
+    if (hin->type != GGML_TYPE_F32 || hin->ne[0] != 8192 ||
+        ggml_nrows(hin) != nr || hin->ne[1] != nr || hin->ne[2] != 1 || hin->ne[3] != 1 ||
+        ggml_nelements(hin) != 8192*nr || !ggml_is_contiguous(hin) ||
+        wn->type != GGML_TYPE_F32 || wn->ne[0] != 8192 ||
+        ggml_nrows(wn) != 1 || ggml_nelements(wn) != 8192 ||
+        !ggml_is_contiguous(wn)) { hc_dbg("super-in", rn); return 0; }
+    int ng = rn->op_params[1];
+    float eps;
+    memcpy(&eps, rn->op_params, 4);
+    if (ng != 4 || !(eps > 0.0f)) { hc_dbg("super-groups", rn); return 0; }
+    int j = i + 1;
+    while (j < N && hc_is_view(cgraph->nodes[j])) j++;
+    if (j >= N) { hc_dbg("super-down-end", rn); return 0; }
+    struct ggml_tensor *down = cgraph->nodes[j];
+    if (!down || down->op != GGML_OP_MUL_MAT || !down->src[0] || !down->src[1] ||
+        down->type != GGML_TYPE_F32 || !ggml_is_contiguous(down) ||
+        ggml_nrows(down) != nr || down->ne[1] != nr || down->ne[2] != 1 || down->ne[3] != 1 ||
+        down->ne[0] != 256 || ggml_nelements(down) != 256*nr ||
+        down->src[1] != rn ||
+        !hc_weight_ok(down->src[0], 8192, 256)) { hc_dbg("super-down", down); return 0; }
+    const struct ggml_tensor *x = down->src[1];
+    if (x->type != GGML_TYPE_F32 || x->ne[0] != 8192 ||
+        ggml_nelements(x) != 8192*nr || !ggml_is_contiguous(x)) { hc_dbg("super-x", down); return 0; }
+    j++;
+    while (j < N && hc_is_view(cgraph->nodes[j])) j++;
+    if (j >= N) { hc_dbg("super-inj-end", down); return 0; }
+    struct ggml_tensor *inject = cgraph->nodes[j];
+    if (!inject || inject->op != GGML_OP_MUL_MAT || !inject->src[0] ||
+        inject->src[1] != x || inject->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(inject) || ggml_nrows(inject) != nr ||
+        inject->ne[1] != nr || inject->ne[2] != 1 || inject->ne[3] != 1 ||
+        inject->ne[0] != 4 || ggml_nelements(inject) != 4*nr ||
+        inject->src[0]->type != down->src[0]->type ||
+        !hc_weight_ok(inject->src[0], 8192, 4)) { hc_dbg("super-inject", inject); return 0; }
+    int j2 = j + 1;
+    while (j2 < N && hc_is_view(cgraph->nodes[j2])) j2++;
+    if (j2 >= N) { hc_dbg("super-scale-end", down); return 0; }
+    struct ggml_tensor *scale = cgraph->nodes[j2];
+    if (!scale || scale->op != GGML_OP_SCALE || scale->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(scale) || ggml_nrows(scale) != nr ||
+        scale->ne[1] != nr || scale->ne[2] != 1 || scale->ne[3] != 1 ||
+        scale->ne[0] != 256 || ggml_nelements(scale) != 256*nr || !scale->src[0] ||
+        !hc_is_alias(scale->src[0], down)) { hc_dbg("super-scale", scale); return 0; }
+    int j3 = j2 + 1;
+    while (j3 < N && hc_is_view(cgraph->nodes[j3])) j3++;
+    if (j3 >= N) { hc_dbg("super-unary-end", down); return 0; }
+    struct ggml_tensor *unary = cgraph->nodes[j3];
+    if (!unary || unary->op != GGML_OP_UNARY || unary->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(unary) || ggml_nrows(unary) != nr ||
+        unary->ne[1] != nr || unary->ne[2] != 1 || unary->ne[3] != 1 ||
+        unary->ne[0] != 256 || ggml_nelements(unary) != 256*nr || !unary->src[0] ||
+        !hc_is_alias(unary->src[0], scale)) { hc_dbg("super-unary", unary); return 0; }
+    int uop = unary->op_params[0];
+    if (uop != GGML_UNARY_OP_SIGMOID && uop != GGML_UNARY_OP_SILU) { hc_dbg("super-uop", unary); return 0; }
+    int j4 = j3 + 1;
+    while (j4 < N && hc_is_view(cgraph->nodes[j4])) j4++;
+    if (j4 >= N) { hc_dbg("super-up-end", down); return 0; }
+    struct ggml_tensor *up = cgraph->nodes[j4];
+    if (!up || up->op != GGML_OP_MUL_MAT || !up->src[0] || !up->src[1] ||
+        up->type != GGML_TYPE_F32 || !ggml_is_contiguous(up) ||
+        ggml_nrows(up) != nr || up->ne[1] != nr || up->ne[2] != 1 || up->ne[3] != 1 ||
+        up->ne[0] != 8192 || ggml_nelements(up) != 8192*nr ||
+        up->src[1]->type != GGML_TYPE_F32 || up->src[1]->ne[0] != 256 ||
+        ggml_nrows(up->src[1]) != nr || ggml_nelements(up->src[1]) != 256*nr ||
+        !ggml_is_contiguous(up->src[1]) ||
+        !hc_is_alias(up->src[1], unary) ||
+        !hc_weight_ok(up->src[0], 256, 8192)) { hc_dbg("super-up", up); return 0; }
+    int p = j4 + 1;
+    while (p < N && hc_is_view(cgraph->nodes[p])) p++;
+    if (p >= N) { hc_dbg("super-mix-end", up); return 0; }
+    struct ggml_tensor *mixed = cgraph->nodes[p];
+    if (!mixed || mixed->op != GGML_OP_MULTI_ADD_UNARY ||
+        mixed->type != GGML_TYPE_F32 || !ggml_is_contiguous(mixed) ||
+        ggml_nrows(mixed) != nr || mixed->ne[1] != nr || mixed->ne[2] != 1 || mixed->ne[3] != 1 ||
+        mixed->ne[0] != 2048 || ggml_nelements(mixed) != 2048*nr ||
+        !mixed->src[0] || !hc_is_alias(mixed->src[0], up) ||
+        !mixed->src[1] || !hc_is_alias(mixed->src[1], rn) ||
+        mixed->op_params[0] != GGML_UNARY_OP_SIGMOID) {
+        hc_dbg("super-mix", mixed); return 0;
+    }
+    if (mixed->data == hin->data || mixed->data == inject->data ||
+        mixed->data == rn->data || inject->data == hin->data) {
+        hc_dbg("super-inplace", mixed); return 0;
+    }
+    if (!hc_use_cached(up->src[0]->data)) {
+        for (int q = 0; q < N; q++) {
+            if (q >= i && q <= p) continue;
+            const struct ggml_tensor *t = cgraph->nodes[q];
+            if (!t) continue;
+            for (size_t s = 0; s < sizeof(t->src) / sizeof(t->src[0]); s++) {
+                const struct ggml_tensor *st = t->src[s];
+                if (hc_is_alias(st, rn) || hc_is_alias(st, down) ||
+                    hc_is_alias(st, scale) || hc_is_alias(st, unary) ||
+                    hc_is_alias(st, up)) {
+                    hc_dbg("super-consumer", t);
+                    return 0;
+                }
+            }
+        }
+    }
+    float sc, bi;
+    memcpy(&sc, (const float *)scale->op_params, 4);
+    memcpy(&bi, (const float *)scale->op_params + 1, 4);
+    if (hc_run_super(rn, down, inject, sc, bi, (enum ggml_unary_op)uop, up, mixed) != 0) {
+        hc_dbg("super-run", rn); return 0;
+    }
+    if (hc_super_verify_left > 0 && nr == 1) {
+        hc_super_verify_left--;
+        hc_super_verify_run(rn, down, inject, sc, bi, (enum ggml_unary_op)uop, up, mixed);
+    }
+    *last = p;
+    return 1;
+#else
+    (void)cgraph; (void)i; (void)last;
+    return 0;
+#endif
+}
+
 int open_cdsp_hc_try(const struct ggml_cgraph *cgraph, int i, int *last);
 int open_cdsp_hc_try(const struct ggml_cgraph *cgraph, int i, int *last) {
 #if defined(OPEN_CDSP_FEATURE_HC_FUSED) && defined(OPEN_CDSP_FEATURE_DENSE_WIDE)
@@ -1139,37 +1536,43 @@ int open_cdsp_hc_try(const struct ggml_cgraph *cgraph, int i, int *last) {
     }
     const int N = cgraph->n_nodes;
     struct ggml_tensor *down = cgraph->nodes[i];
+    const int nr = down ? (int)ggml_nrows(down) : 0;
     if (!down || down->op != GGML_OP_MUL_MAT || !down->src[0] || !down->src[1] ||
         down->type != GGML_TYPE_F32 || !ggml_is_contiguous(down) ||
-        ggml_nrows(down) != 1 || down->ne[0] != 256 ||
+        (nr != 1 && nr != 2) || down->ne[1] != nr || down->ne[2] != 1 || down->ne[3] != 1 ||
+        down->ne[0] != 256 || ggml_nelements(down) != 256*nr ||
         !hc_weight_ok(down->src[0], 8192, 256)) { hc_dbg("down", down); return 0; }
     const struct ggml_tensor *x = down->src[1];
     if (x->type != GGML_TYPE_F32 || x->ne[0] != 8192 ||
-        ggml_nelements(x) != 8192 || !ggml_is_contiguous(x)) { hc_dbg("x", down); return 0; }
+        ggml_nelements(x) != 8192*nr || !ggml_is_contiguous(x)) { hc_dbg("x", down); return 0; }
     int j = i + 1;
     while (j < N && hc_is_view(cgraph->nodes[j])) j++;
     if (j >= N) { hc_dbg("j-end", down); return 0; }
     struct ggml_tensor *inject = cgraph->nodes[j];
     if (!inject || inject->op != GGML_OP_MUL_MAT || !inject->src[0] ||
         inject->src[1] != x || inject->type != GGML_TYPE_F32 ||
-        !ggml_is_contiguous(inject) || ggml_nrows(inject) != 1 ||
-        inject->ne[0] != 4 || inject->src[0]->type != down->src[0]->type ||
+        !ggml_is_contiguous(inject) || ggml_nrows(inject) != nr ||
+        inject->ne[1] != nr || inject->ne[2] != 1 || inject->ne[3] != 1 ||
+        inject->ne[0] != 4 || ggml_nelements(inject) != 4*nr ||
+        inject->src[0]->type != down->src[0]->type ||
         !hc_weight_ok(inject->src[0], 8192, 4)) { hc_dbg("inject", inject); return 0; }
     int k = j + 1;
     while (k < N && hc_is_view(cgraph->nodes[k])) k++;
     if (k >= N) { hc_dbg("k-end", down); return 0; }
     struct ggml_tensor *scale = cgraph->nodes[k];
     if (!scale || scale->op != GGML_OP_SCALE || scale->type != GGML_TYPE_F32 ||
-        !ggml_is_contiguous(scale) || ggml_nrows(scale) != 1 ||
-        scale->ne[0] != 256 || !scale->src[0] ||
+        !ggml_is_contiguous(scale) || ggml_nrows(scale) != nr ||
+        scale->ne[1] != nr || scale->ne[2] != 1 || scale->ne[3] != 1 ||
+        scale->ne[0] != 256 || ggml_nelements(scale) != 256*nr || !scale->src[0] ||
         !hc_is_alias(scale->src[0], down)) { hc_dbg("scale", scale); return 0; }
     int m = k + 1;
     while (m < N && hc_is_view(cgraph->nodes[m])) m++;
     if (m >= N) { hc_dbg("m-end", down); return 0; }
     struct ggml_tensor *unary = cgraph->nodes[m];
     if (!unary || unary->op != GGML_OP_UNARY || unary->type != GGML_TYPE_F32 ||
-        !ggml_is_contiguous(unary) || ggml_nrows(unary) != 1 ||
-        unary->ne[0] != 256 || !unary->src[0] ||
+        !ggml_is_contiguous(unary) || ggml_nrows(unary) != nr ||
+        unary->ne[1] != nr || unary->ne[2] != 1 || unary->ne[3] != 1 ||
+        unary->ne[0] != 256 || ggml_nelements(unary) != 256*nr || !unary->src[0] ||
         !hc_is_alias(unary->src[0], scale)) { hc_dbg("unary", unary); return 0; }
     int uop = unary->op_params[0];
     if (uop != GGML_UNARY_OP_SIGMOID && uop != GGML_UNARY_OP_SILU) { hc_dbg("uop", unary); return 0; }
@@ -1179,9 +1582,11 @@ int open_cdsp_hc_try(const struct ggml_cgraph *cgraph, int i, int *last) {
     struct ggml_tensor *up = cgraph->nodes[n];
     if (!up || up->op != GGML_OP_MUL_MAT || !up->src[0] || !up->src[1] ||
         up->type != GGML_TYPE_F32 || !ggml_is_contiguous(up) ||
-        ggml_nrows(up) != 1 || up->ne[0] != 8192 ||
+        ggml_nrows(up) != nr || up->ne[1] != nr || up->ne[2] != 1 || up->ne[3] != 1 ||
+        up->ne[0] != 8192 || ggml_nelements(up) != 8192*nr ||
         up->src[1]->type != GGML_TYPE_F32 || up->src[1]->ne[0] != 256 ||
-        ggml_nelements(up->src[1]) != 256 || !ggml_is_contiguous(up->src[1]) ||
+        ggml_nrows(up->src[1]) != nr || ggml_nelements(up->src[1]) != 256*nr ||
+        !ggml_is_contiguous(up->src[1]) ||
         !hc_is_alias(up->src[1], unary) ||
         !hc_weight_ok(up->src[0], 256, 8192)) { hc_dbg("up", up); return 0; }
     if (up->data == x->data || inject->data == x->data) { hc_dbg("inplace", up); return 0; }
@@ -1208,7 +1613,7 @@ int open_cdsp_hc_try(const struct ggml_cgraph *cgraph, int i, int *last) {
         const char *hv = getenv("OPEN_CDSP_HC_VERIFY");
         hc_verify_left = hv && hv[0] && hv[0] != '0' ? (atoi(hv) > 0 ? atoi(hv) : 1) : 0;
     }
-    if (hc_verify_left > 0) {
+    if (hc_verify_left > 0 && nr == 1) {
         hc_verify_left--;
         hc_verify_run(down, inject, sc, bi, (enum ggml_unary_op)uop, up);
     }
@@ -1275,11 +1680,27 @@ void open_cdsp_graph_report(uint64_t idx) {
 
 static void open_cdsp_atexit(void) {
     print_host_stats();
+    if (n2v_dense_calls)
+        fprintf(stderr, "N2_VERIFY DENSE calls=%llu rel_l2=%.9g max_abs=%.9g\n",
+                (unsigned long long)n2v_dense_calls,
+                n2v_dense_norm > 0 ? sqrt(n2v_dense_err / n2v_dense_norm) : 0.0,
+                n2v_dense_max);
+    if (n2v_hc_calls)
+        fprintf(stderr, "N2_VERIFY HC calls=%llu super=%llu rel_l2=%.9g max_abs=%.9g\n",
+                (unsigned long long)n2v_hc_calls,
+                (unsigned long long)n2v_hc_super_calls,
+                n2v_hc_norm > 0 ? sqrt(n2v_hc_err / n2v_hc_norm) : 0.0,
+                n2v_hc_max);
+    if (n2v_moe_calls)
+        fprintf(stderr, "N2_VERIFY MOE calls=%llu rel_l2=%.9g max_abs=%.9g\n",
+                (unsigned long long)n2v_moe_calls,
+                n2v_moe_norm > 0 ? sqrt(n2v_moe_err / n2v_moe_norm) : 0.0,
+                n2v_moe_max);
 #ifdef OPEN_CDSP_FEATURE_DENSE_WIDE
 #ifdef OPEN_CDSP_FEATURE_HC_FUSED
-    if (hc_calls) fprintf(stderr,"HC_FUSED calls=%llu projections=%llu cycles=%llu mappings=%zu\n",
+    if (hc_calls) fprintf(stderr,"HC_FUSED calls=%llu projections=%llu cycles=%llu mappings=%zu super=%llu\n",
         (unsigned long long)hc_calls,(unsigned long long)hc_projections,
-        (unsigned long long)hc_cycles,hc_count);
+        (unsigned long long)hc_cycles,hc_count,(unsigned long long)hc_super_calls);
 #endif
     if (dense_wide) fprintf(stderr,"DENSE_WIDE calls=%llu projections=%llu cycles=%llu mappings=%zu\n",
         (unsigned long long)wide_calls,(unsigned long long)wide_projections,
@@ -1294,6 +1715,8 @@ static void open_cdsp_atexit(void) {
 #ifdef OPEN_CDSP_IOC_MOE
     if (moe_fd >= 0) close(moe_fd);
     if (moe_calls) fprintf(stderr,"CDSP MoE layers=%llu cycles/layer=%llu\n",moe_calls,moe_cycles/moe_calls);
+    if (moe_uniq_calls) fprintf(stderr,"CDSP_MOE_UNIQ calls=%llu avg_unique=%.3f\n",
+        moe_uniq_calls, (double)moe_uniq_sum/(double)moe_uniq_calls);
 #endif
 #ifdef OPEN_CDSP_FEATURE_Q40_DIRECT
     if (direct_requested && profile_hmx)
@@ -1536,8 +1959,16 @@ static int open_cdsp_init(void) {
     if (!g_api)
         g_mb = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE,
                     MAP_SHARED, g_fd, OPEN_CDSP_MMAP_MBOX_OFF);
-    g_arena = (uint8_t *)mmap(NULL, 16 * 1024 * 1024, PROT_READ | PROT_WRITE,
-                              MAP_SHARED, g_fd, OPEN_CDSP_MMAP_ARENA_OFF);
+    {
+        const char *wb = getenv("OPEN_CDSP_WB_ARENA");
+        unsigned long long arena_off = (wb && wb[0] == '1') ?
+            OPEN_CDSP_MMAP_ARENA_WB_OFF : OPEN_CDSP_MMAP_ARENA_OFF;
+        g_arena = (uint8_t *)mmap(NULL, 16 * 1024 * 1024, PROT_READ | PROT_WRITE,
+                                  MAP_SHARED, g_fd, arena_off);
+        if (g_arena != MAP_FAILED)
+            fprintf(stderr, "open-cdsp: arena mmap %s\n",
+                    arena_off == OPEN_CDSP_MMAP_ARENA_WB_OFF ? "WB" : "WC");
+    }
     if (g_mb == MAP_FAILED || g_arena == MAP_FAILED) {
         fprintf(stderr, "open-cdsp: mmap failed: %s\n", strerror(errno));
         close(g_fd);
@@ -1563,7 +1994,13 @@ static int open_cdsp_init(void) {
         return -1;
     }
 
-    struct open_cdsp_bw_req bw = { 135000000U, 135000000U };
+    uint32_t bw_kbps = 135000000U;
+    const char *bw_env = getenv("OPEN_CDSP_BW_KBPS");
+    if (bw_env && bw_env[0]) {
+        unsigned long long v = strtoull(bw_env, NULL, 0);
+        if (v) bw_kbps = (uint32_t)(v > 0xffffffffULL ? 0xffffffffULL : v);
+    }
+    struct open_cdsp_bw_req bw = { bw_kbps, bw_kbps };
     ioctl(g_fd, OPEN_CDSP_IOC_SET_BW, &bw);
 
     const char *pll_env = getenv("OPEN_CDSP_PLL");
@@ -3345,7 +3782,7 @@ static int run_q4i8_rows(ocdsp_wgt_t *w, const float *x, float *y, uint32_t m_ro
                : (w->q4i8_group16 ? OPEN_CDSP_MATMUL_GROUP16 : 0),
         .x_offset = CDSP_X_OFF, .y_offset = CDSP_Y_OFF,
     };
-    if (ioctl(g_fd, OPEN_CDSP_IOC_MATMUL, &req)) return -1;
+    if (open_cdsp_npu_ioctl(OPEN_CDSP_IOC_MATMUL, &req)) return -1;
     if (profile_hmx) clock_gettime(CLOCK_MONOTONIC, &t2);
     if (profile_shapes)
         record_shape(w, &req, &t1, (uint64_t)w->q4i8_total_bytes * m_rows / w->m);
@@ -3386,7 +3823,7 @@ static int run_q4i8_n2(ocdsp_wgt_t *w, const float *x0, const float *x1,
         .flags = w->q4i8_group16 ? OPEN_CDSP_MATMUL_GROUP16 : 0,
         .x_offset = CDSP_X_OFF, .y_offset = CDSP_Y_OFF,
     };
-    if (ioctl(g_fd, OPEN_CDSP_IOC_MATMUL, &req)) return -1;
+    if (open_cdsp_npu_ioctl(OPEN_CDSP_IOC_MATMUL, &req)) return -1;
     unpack_q4i8_y(y0, (const int32_t *)(g_arena + CDSP_Y_OFF), w, w->m, xmin0, xs0);
     unpack_q4i8_y(y1, (const int32_t *)(g_arena + CDSP_Y_OFF + (size_t)w->m * 4ULL), w, w->m, xmin1, xs1);
     if (w->q4i8_bias) {
@@ -3551,20 +3988,20 @@ static int run_q4i8_prefill(ocdsp_wgt_t *w, const float *const *x_ptrs,
         if (w->q4i8_bias) {
             for (uint32_t t = 0; t < nb; t++)
                 compute_x_block_sums(x_sum_mat[t], x_ptrs[off + t], w->k_orig, q4k);
-            if (ioctl(g_fd, OPEN_CDSP_IOC_MATMUL_START, &req)) {
+            if (open_cdsp_npu_ioctl(OPEN_CDSP_IOC_MATMUL_START, &req)) {
                 static int logged = 0;
                 if (!logged++) fprintf(stderr, "open-cdsp: run_q4i8_prefill start failed: m=%u k=%u n=%u errno=%d\n", w->m, q4k, nb, errno);
                 return -1;
             }
             /* Overlap tiled single-pass bias computation with NPU HMX execution. */
             compute_q4i8_bias_batch(g_prefill_bias_buf, w, w->m, nb, (const float (*)[512])x_sum_mat);
-            if (ioctl(g_fd, OPEN_CDSP_IOC_MATMUL_WAIT, &req)) {
+            if (open_cdsp_npu_ioctl(OPEN_CDSP_IOC_MATMUL_WAIT, &req)) {
                 static int logged = 0;
                 if (!logged++) fprintf(stderr, "open-cdsp: run_q4i8_prefill wait failed: m=%u k=%u n=%u errno=%d\n", w->m, q4k, nb, errno);
                 return -1;
             }
         } else {
-            if (ioctl(g_fd, OPEN_CDSP_IOC_MATMUL, &req)) {
+            if (open_cdsp_npu_ioctl(OPEN_CDSP_IOC_MATMUL, &req)) {
                 static int logged = 0;
                 if (!logged++) fprintf(stderr, "open-cdsp: run_q4i8_prefill ioctl failed: m=%u k=%u n=%u errno=%d\n", w->m, q4k, nb, errno);
                 return -1;
@@ -3626,7 +4063,7 @@ static int start_matrix_m(const ocdsp_wgt_t *w, uint32_t m_rows, uint32_t op,
 #endif
         struct timespec start;
         if (profile_shapes) clock_gettime(CLOCK_MONOTONIC, &start);
-        if (ioctl(g_fd, OPEN_CDSP_IOC_MATMUL, &req)) return -1;
+        if (open_cdsp_npu_ioctl(OPEN_CDSP_IOC_MATMUL, &req)) return -1;
         if (profile_shapes) record_shape(w, &req, &start, hmx ? w->hmx_total_bytes : w->total_bytes);
         if (pr0) *pr0 = req.result[0];
         if (pr1) *pr1 = req.result[1];
@@ -4220,7 +4657,7 @@ int open_cdsp_mul_mat_rows_start(const struct ggml_tensor *src0,
             .weight_offset = w->q4i8_slab_off,
             .x_offset = CDSP_X_OFF, .y_offset = CDSP_Y_OFF,
         };
-        if (ioctl(g_fd, OPEN_CDSP_IOC_MATMUL_START, &req) != 0) {
+        if (open_cdsp_npu_ioctl(OPEN_CDSP_IOC_MATMUL_START, &req) != 0) {
             fprintf(stderr, "open-cdsp: MATMUL_START failed errno=%d (%s) m=%u k=%u\n", errno, strerror(errno), m_cdsp, w->k_pad);
             return -1;
         }
@@ -4239,7 +4676,7 @@ int open_cdsp_mul_mat_rows_wait(void) {
     if (!w) return 0;
     g_cc_async.w = NULL;
     struct open_cdsp_matmul req = {0};
-    if (ioctl(g_fd, OPEN_CDSP_IOC_MATMUL_WAIT, &req) != 0) {
+    if (open_cdsp_npu_ioctl(OPEN_CDSP_IOC_MATMUL_WAIT, &req) != 0) {
         fprintf(stderr, "open-cdsp: MATMUL_WAIT failed errno=%d (%s)\n", errno, strerror(errno));
         return -1;
     }
@@ -4651,7 +5088,7 @@ static int direct_gate_up(const struct ggml_tensor *up, const struct ggml_tensor
     memcpy(g_arena + CDSP_X_OFF + sizeof(act), scale, sizeof(scale));
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (profile_hmx) clock_gettime(CLOCK_MONOTONIC, &submitted);
-    if (ioctl(g_fd, OPEN_CDSP_IOC_NN_GRAPH, &graph) || graph.completed != graph.count) return -1;
+    if (open_cdsp_npu_ioctl(OPEN_CDSP_IOC_NN_GRAPH, &graph) || graph.completed != graph.count) return -1;
     if (profile_hmx) {
         clock_gettime(CLOCK_MONOTONIC, &finished);
         direct_map_ns += elapsed_ns(begin, mapped);
@@ -5077,7 +5514,7 @@ static int grouped_decode(const struct ggml_tensor *up, const struct ggml_tensor
                 }
             }
 
-            if (ioctl(g_fd, OPEN_CDSP_IOC_NN_GRAPH, &ng) == 0 && ng.completed == ng.count) {
+            if (open_cdsp_npu_ioctl(OPEN_CDSP_IOC_NN_GRAPH, &ng) == 0 && ng.completed == ng.count) {
                 clock_gettime(CLOCK_MONOTONIC, &end);
                 for (uint32_t t = 0; t < n_tok; t++) {
                     for (uint32_t i = 0; i < routes; i++) {
@@ -5100,7 +5537,7 @@ static int grouped_decode(const struct ggml_tensor *up, const struct ggml_tensor
 #endif
 #ifdef OPEN_CDSP_IOC_SUBMIT_START
     if (miss_cnt > 0) {
-        if (ioctl(g_fd, OPEN_CDSP_IOC_SUBMIT_START, &queue)) return -1;
+        if (open_cdsp_npu_ioctl(OPEN_CDSP_IOC_SUBMIT_START, &queue)) return -1;
         /* Overlap cold-expert CPU matvecs with CDSP running the hot experts! */
         for (uint32_t t = 0; t < n_tok; t++) {
             for (uint32_t i = 0; i < routes; i++) {
@@ -5124,11 +5561,11 @@ static int grouped_decode(const struct ggml_tensor *up, const struct ggml_tensor
                 }
             }
         }
-        if (ioctl(g_fd, OPEN_CDSP_IOC_SUBMIT_WAIT, &queue) || queue.completed != queue.count) return -1;
+        if (open_cdsp_npu_ioctl(OPEN_CDSP_IOC_SUBMIT_WAIT, &queue) || queue.completed != queue.count) return -1;
     } else
 #endif
     {
-        if (ioctl(g_fd, OPEN_CDSP_IOC_SUBMIT, &queue) || queue.completed != queue.count) return -1;
+        if (open_cdsp_npu_ioctl(OPEN_CDSP_IOC_SUBMIT, &queue) || queue.completed != queue.count) return -1;
     }
     clock_gettime(CLOCK_MONOTONIC, &end);
 #ifdef OPEN_CDSP_HMX_Q4_INT8

@@ -9,7 +9,8 @@
 
 /* mmap offsets */
 #define OPEN_CDSP_MMAP_MBOX_OFF     0x00000ULL  /* 16 KB mailbox at PA 0x8b90_4000 */
-#define OPEN_CDSP_MMAP_ARENA_OFF    0x10000ULL  /* 16 MB carveout arena at PA 0x8c00_0000 */
+#define OPEN_CDSP_MMAP_ARENA_OFF    0x10000ULL  /* 16 MB carveout arena at PA 0x8c00_0000 (WC) */
+#define OPEN_CDSP_MMAP_ARENA_WB_OFF 0x20000ULL  /* 16 MB carveout arena, cached WB (no WC alias) */
 #define OPEN_CDSP_MMAP_PHYS_BASE    0x10000000ULL /* + (handle << 24) for ALLOC_PHYS */
 
 struct open_cdsp_alloc_req {
@@ -216,6 +217,7 @@ struct open_cdsp_moe {
     __u32 weights[4];
     __u32 input, output, shared_q6, limit;
     __u32 cycles, experts[8];
+    __u32 uniq; /* unique routed experts for N=2 (out) */
 };
 /* Graph only. 512-row tiles with 2048 columns. aux0=0 Q4_K, 1 Q6_K.
  * Buffers: tiled weights (read only), F32 input, F32 output. */
@@ -226,8 +228,11 @@ struct open_cdsp_moe {
 /* n=32..16384 by 32, count=256..8192 by 256. aux0=16 is the
  * 2048x128 BF16 indexer expanded to the 256-row F32 router layout. */
 /* Fused hyper-connection block. n=8192, count=256. aux0 bit 0/1 selects the
- * 53-vector Q6_K layout for down+inject and up respectively. aux1 is the
- * activation: 7=SIGMOID, 10=SILU. fparam0/fparam1 are the
+ * 53-vector Q6_K layout for down+inject and up respectively; bit 2 enables
+ * the super-fused RMSNorm + multi-add path. In super mode bufs[0] appends
+ * norm_w (8192 f32) and a 128-byte parameter header (eps, mix scale, nadd,
+ * unary, norm groups); bufs[3] receives the 2048-float mixed result.
+ * aux1 is the activation: 7=SIGMOID, 10=SILU. fparam0/fparam1 are the
  * SCALE factor and bias as IEEE-754 bits. bufs: [packed down(256)+inject(4)
  * padded to 288 rows], [packed up 8192 rows], [arena X 8192 f32], [arena up
  * output 8192 f32], [arena inject output 32 f32]. */

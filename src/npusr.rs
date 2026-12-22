@@ -5,7 +5,8 @@ use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::mmu::{
-    CACHE_L1_L2_WB, CACHE_NONE_SHARED, PAGE_16M, isync, make_tlb_pa, read_pcycle, syncht, tlbw,
+    CACHE_L1_L2_WB, CACHE_NONE_SHARED, DYN_TLB_BASE, DYN_TLB_SLOTS, PAGE_16M, isync,
+    make_tlb_pa, read_pcycle, syncht, tlbw,
 };
 use crate::TELEM_ADDR;
 
@@ -175,7 +176,7 @@ unsafe fn map_buf(pa_lo: u32, pa_hi: u32, len: u32, cache: u32, slot: &mut u32) 
     let base_lo = pa_lo & !0x00FF_FFFF;
     let span = (off as u64) + (len as u64);
     let count = ((span + 0x00FF_FFFF) >> 24) as u32;
-    if *slot + count > 48 {
+    if *slot + count > DYN_TLB_SLOTS {
         return 0;
     }
     let start_slot = *slot;
@@ -185,7 +186,7 @@ unsafe fn map_buf(pa_lo: u32, pa_hi: u32, len: u32, cache: u32, slot: &mut u32) 
     while i < count {
         let va = 0x4000_0000u32 + ((start_slot + i) << 24);
         let (hi, lo) = make_tlb_pa(va, p_lo, p_hi, PAGE_16M, 0x7, cache);
-        unsafe { tlbw(16 + start_slot + i, hi, lo) };
+        unsafe { tlbw(DYN_TLB_BASE + start_slot + i, hi, lo) };
         let (next_lo, carry) = p_lo.overflowing_add(0x0100_0000);
         p_lo = next_lo;
         if carry {
@@ -485,8 +486,8 @@ unsafe fn run_q40(mut m: *const u32, limit: u32) -> (u32, u32) {
         ensure_hmx_ssr();
         invalidate_vtcm_cache();
         let layout = read_volatile(m.add(3));
-        // A 576 KiB expert spans at most two 16 MiB pages. Reserve up to
-        // 32 of the 48 dynamic TLB slots and sync the DMA engine just once.
+        // A 576 KiB expert spans at most two 16 MiB pages. Reserve dynamic
+        // TLB slots up to DYN_TLB_SLOTS and sync the DMA engine just once.
         let mut jobs = [(0u32, 0u32); 16];
         let mut slot = 0;
         let first = map_buf(lo, hi, 589824, CACHE_L1_L2_WB, &mut slot);

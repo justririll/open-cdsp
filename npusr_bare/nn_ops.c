@@ -1288,7 +1288,9 @@ struct q40_kblock {
     uint32_t scale_u32; // IEEE binary32 bit pattern of s[k]
 };
 
-static struct q40_kblock q40_kb[64] __attribute__((aligned(64)));
+static int moe_slot;
+static struct q40_kblock q40_kb_pair[2][64] __attribute__((aligned(64)));
+#define q40_kb (q40_kb_pair[moe_slot])
 
 // Alignment constraints:
 // - x_vtcm: 128B-aligned VTCM pointer (18 HVX vectors: 2048B int8 + 256B fp32 scales)

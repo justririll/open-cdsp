@@ -48,7 +48,7 @@ def select(fd, box, target):
         require(read(SLOT) == value, "source readback mismatch")
 
     require(struct.unpack_from("<I", box)[0] == 0x43445350 and
-            4 <= struct.unpack_from("<I", box, 4)[0] <= 16, "unexpected firmware ABI")
+            4 <= struct.unpack_from("<I", box, 4)[0] <= 25, "unexpected firmware ABI")
     vote(8000000)
     require(command(box, 1)[0] == 0x504f4e47, "ping failed")
     current = read(SLOT)

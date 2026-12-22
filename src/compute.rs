@@ -1,4 +1,5 @@
 use super::*;
+use crate::mmu::{DYN_TLB_BASE, DYN_TLB_SLOTS};
 
 // Bit 31 is internal to the four-thread work descriptor.
 pub(super) const AFFINE: u32 = 1 << 31;
@@ -80,7 +81,7 @@ unsafe fn submit_q4i8_pipelined(count: u32) -> Option<(u32, u32)> {
                 (k / 128) * 2176
             };
             let total_bytes = (m / 32) * stride_q4;
-            let slot_base = if bank_sel == 0 { 16u32 } else { 20u32 };
+            let slot_base = if bank_sel == 0 { DYN_TLB_BASE } else { DYN_TLB_BASE + 4 };
             let va_base = if bank_sel == 0 { 0x4000_0000u32 } else { 0x4400_0000u32 };
             let mut p_lo = pa_lo & !0x00FF_FFFFu32;
             let mut p_hi = pa_hi;
@@ -259,7 +260,7 @@ pub(crate) unsafe fn hmx_q4_int8_graph_run(start_idx: u32, run_len: u32) -> bool
             let ktiles = k / 32;
             let stride_q4 = if is_q6 { ktiles * 1152 } else if group16 { ktiles * 640 } else { (k / 128) * 2176 };
             let total_bytes = (m / 32) * stride_q4;
-            let slot_base = if bank_sel == 0 { 16u32 } else { 20u32 };
+            let slot_base = if bank_sel == 0 { DYN_TLB_BASE } else { DYN_TLB_BASE + 4 };
             let va_base = if bank_sel == 0 { 0x4000_0000u32 } else { 0x4400_0000u32 };
             let mut p_lo = pa_lo & !0x00FF_FFFFu32;
             let mut p_hi = pa_hi;
@@ -1650,14 +1651,14 @@ pub(super) unsafe fn hmx_q4_int8(pa_lo: u32, pa_hi: u32, mode: u32) -> (u32, u32
         }
         // Inline JTLB mapping (15 ns/slot) when driver passes 36-bit SMMU IOVA in (pa_lo, pa_hi):
         // eliminates 1-2 extra CMD_MAP_WINDOW mailbox round-trips per matmul for any model size (4B..100B).
-        let w_va = if n_slots > 0 && n_slots <= 48 {
+        let w_va = if n_slots > 0 && n_slots <= DYN_TLB_SLOTS {
             let mut p_lo = pa_lo & !0x00FF_FFFFu32;
             let mut p_hi = pa_hi;
             let mut i = 0u32;
             while i < n_slots {
                 let va = 0x4000_0000u32 + (i << 24);
                 let (hi, lo) = make_tlb_pa(va, p_lo, p_hi, PAGE_16M, 0x7, CACHE_L1_L2_WB);
-                tlbw(16 + i, hi, lo);
+                tlbw(DYN_TLB_BASE + i, hi, lo);
                 let (next_lo, carry) = p_lo.overflowing_add(0x0100_0000);
                 p_lo = next_lo;
                 if carry {

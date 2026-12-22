@@ -78,6 +78,9 @@ static void wide_arena_init(void) {
         munmap(buf, span);
         return;
     }
+    /* Keep the pre-faulted THP arena from being split or swapped while a large
+     * hugetlb MoE reservation leaves little free RAM during the first token. */
+    mlock(buf, span);
     wide_arena_next = buf;
     wide_arena_left = span;
     wide_arena_total = span;
@@ -106,9 +109,12 @@ static int wide_eligible(const struct ggml_tensor *y) {
     if (!w || !x || !w->data || !x->data || !y->data ||
         x->type!=GGML_TYPE_F32 || y->type!=GGML_TYPE_F32 ||
         !ggml_is_contiguous(w) || !ggml_is_contiguous(x) || !ggml_is_contiguous(y) ||
-        ggml_nelements(x)!=w->ne[0] || x->ne[0]!=w->ne[0] ||
-        ggml_nelements(y)!=w->ne[1] || y->ne[0]!=w->ne[1] ||
-        w->ne[2]!=1 || w->ne[3]!=1 || strstr(w->name,"_shexp.")) return 0;
+        w->ne[2]!=1 || w->ne[3]!=1 || x->ne[2]!=1 || x->ne[3]!=1 ||
+        y->ne[2]!=1 || y->ne[3]!=1 || strstr(w->name,"_shexp.")) return 0;
+    int nrows = (int)ggml_nrows(x);
+    if (nrows < 1 || nrows > 2 || ggml_nrows(y) != nrows) return 0;
+    if (ggml_nelements(x)!=w->ne[0]*nrows || x->ne[0]!=w->ne[0] ||
+        ggml_nelements(y)!=w->ne[1]*nrows || y->ne[0]!=w->ne[1]) return 0;
     if (w->type==GGML_TYPE_BF16) return w->ne[0]==2048 && w->ne[1]==128;
     return (w->type==GGML_TYPE_Q4_K || w->type==GGML_TYPE_Q6_K) &&
         w->ne[0]>=256 && w->ne[0]<=8192 && !(w->ne[0]%256) &&
@@ -181,40 +187,85 @@ static int wide_group(struct ggml_tensor *const *nodes,int n) {
 static int wide_run(struct ggml_tensor *const *nodes,int n) {
     uint64_t wt0 = token_stats_enabled() ? token_now_ns() : 0;
     struct open_cdsp_graph graph={0};
-    uint32_t offsets[5], cursor=CDSP_Y_OFF;
+    struct { int node; uint32_t off; unsigned start, part, padded; } chunks[OPEN_CDSP_GRAPH_MAX];
+    int nchunks=0;
+    uint32_t cursor=CDSP_Y_OFF;
     uint64_t call_bytes=0;
     const struct ggml_tensor *x=nodes[0]->src[1];
+    const int nrows=(int)ggml_nrows(x);
     for (int i=0;i<n;i++) {
         struct ggml_tensor *y=nodes[i];
         if (y->src[1]!=x || !wide_eligible(y)) return -1;
         const struct ggml_tensor *w=y->src[0];
         unsigned cols=w->ne[0], rows=w->ne[1], fmt=w->type==GGML_TYPE_BF16 ? 16 : w->type==GGML_TYPE_Q6_K ? 9 : 0;
         unsigned stride=fmt==16 ? cols*2 : cols/256*(fmt ? 210 : 144);
-        offsets[i]=cursor;
         // Bound each mapping, output scratch and DMA writeback separately.
         for (unsigned start=0;start<rows;start+=16384) {
             unsigned part=rows-start>16384 ? 16384 : rows-start;
             unsigned padded=(part+31)&~31u;
             unsigned bytes=fmt==16 ? 2u<<20 : padded*(cols/256)*(fmt ? 53 : 37)*4;
-            if (cursor+4*padded>CDSP_Y_OFF+(3u<<20) || graph.count==OPEN_CDSP_GRAPH_MAX) return -1;
+            if (cursor+4u*padded*nrows>CDSP_Y_OFF+(3u<<20) ||
+                graph.count==OPEN_CDSP_GRAPH_MAX || nchunks==OPEN_CDSP_GRAPH_MAX) return -1;
             uint32_t id=wide_pin((const uint8_t *)w->data+(size_t)start*stride,cols,part,fmt,bytes);
             if (!id) return -1;
             graph.nodes[graph.count++].u.nn=(struct open_cdsp_nn_op){
-                .op=OPEN_CDSP_NN_DENSE_K,.count=cols,.n=padded,.aux0=fmt,
-                .bufs={{.handle=id,.len=bytes},{.offset=CDSP_X_OFF,.len=cols*4},
-                       {.offset=cursor,.len=padded*4}}};
-            cursor+=4*padded;
+                .op=OPEN_CDSP_NN_DENSE_K,.count=cols,.n=padded,
+                .aux0=fmt | (nrows==2 ? 32u : 0u),
+                .bufs={{.handle=id,.len=bytes},
+                       {.offset=CDSP_X_OFF,.len=cols*4u*nrows},
+                       {.offset=cursor,.len=padded*4u*nrows}}};
+            chunks[nchunks++]=(typeof(chunks[0])){i,cursor,start,part,padded};
+            cursor+=4u*padded*nrows;
             call_bytes+=bytes;
         }
     }
     int grp=wide_group(nodes,n);
     uint64_t wt1 = token_stats_enabled() ? token_now_ns() : 0;
-    memcpy(g_arena+CDSP_X_OFF,x->data,x->ne[0]*4);
+    memcpy(g_arena+CDSP_X_OFF,x->data,(size_t)x->ne[0]*4*nrows);
     uint64_t wt2 = token_stats_enabled() ? token_now_ns() : 0;
-    int wrc = ioctl(g_fd,OPEN_CDSP_IOC_NN_GRAPH,&graph);
+    int wrc = open_cdsp_npu_ioctl(OPEN_CDSP_IOC_NN_GRAPH, &graph);
     uint64_t wt3 = token_stats_enabled() ? token_now_ns() : 0;
     if (wrc || graph.completed!=graph.count) return -1;
-    for (int i=0;i<n;i++) memcpy(nodes[i]->data,g_arena+offsets[i],nodes[i]->ne[0]*4);
+    for (int c=0;c<nchunks;c++) {
+        const struct ggml_tensor *y=nodes[chunks[c].node];
+        size_t rows=(size_t)y->ne[0];
+        for (int t=0;t<nrows;t++)
+            memcpy((char *)y->data + (size_t)t*rows*4 + (size_t)chunks[c].start*4,
+                   g_arena + chunks[c].off + (size_t)t*chunks[c].padded*4,
+                   (size_t)chunks[c].part*4);
+    }
+    if (nrows == 2 && n2_verify_on()) {
+        const int cols = (int)x->ne[0];
+        for (int t = 0; t < 2; t++) {
+            struct open_cdsp_graph g1 = {0};
+            g1.count = graph.count;
+            for (int k = 0; k < graph.count; k++) {
+                struct open_cdsp_nn_op op1 = graph.nodes[k].u.nn;
+                op1.aux0 &= ~32u;
+                op1.bufs[1].len /= 2u;
+                op1.bufs[2].len /= 2u;
+                g1.nodes[k].u.nn = op1;
+            }
+            memcpy(g_arena + CDSP_X_OFF, (const char *)x->data + (size_t)t * cols * 4,
+                   (size_t)cols * 4);
+            int rc1 = open_cdsp_npu_ioctl(OPEN_CDSP_IOC_NN_GRAPH, &g1);
+            if (rc1 || g1.completed != g1.count) {
+                fprintf(stderr, "N2_VERIFY DENSE error t=%d rc=%d completed=%u/%u\n",
+                        t, rc1, g1.completed, g1.count);
+                break;
+            }
+            for (int c = 0; c < nchunks; c++) {
+                const struct ggml_tensor *y = nodes[chunks[c].node];
+                size_t rows = (size_t)y->ne[0];
+                const float *ref = (const float *)((const char *)y->data +
+                                      (size_t)t * rows * 4 + (size_t)chunks[c].start * 4);
+                const float *got = (const float *)(g_arena + chunks[c].off);
+                n2v_add(&n2v_dense_err, &n2v_dense_norm, &n2v_dense_max,
+                        got, ref, chunks[c].part);
+            }
+        }
+        n2v_dense_calls++;
+    }
     if (token_stats_enabled()) {
         uint64_t wt4 = token_now_ns();
         stat_calls[ST_WIDE]++;
@@ -241,22 +292,27 @@ static int wide_run(struct ggml_tensor *const *nodes,int n) {
 // with the other wide weights; the intermediate 256-float state stays in VTCM.
 static int hc_fused_enabled;
 struct hc_entry {
-    const void *down, *inject, *up;
-    uint32_t di_fmt, up_fmt, di_len, up_len, di_handle, up_handle;
+    const void *down, *inject, *up, *norm;
+    uint32_t di_fmt, up_fmt, di_len, di_len_base, up_len, di_handle, up_handle;
+    uint32_t params[5];
 };
 static struct hc_entry hc_cache[128];
 static size_t hc_count;
 static uint64_t hc_calls, hc_cycles, hc_projections, hc_bytes;
 static uint64_t hc_copy_in_ns, hc_copy_out_ns, hc_ioctl_ns;
-static uint64_t hc_phase[12], hc_trace_calls;
+static uint64_t hc_phase[16], hc_trace_calls, hc_super_calls;
+static int hc_super_dump;
+static float hc_super_rank[256] __attribute__((aligned(128)));
 static int hc_trace_env = -1;
 
 static uint32_t hc_pack_di(const uint8_t *down, const uint8_t *inject,
-                           unsigned cols, unsigned fmt, uint32_t *len_out) {
+                           unsigned cols, unsigned fmt, uint32_t *len_out,
+                           const uint8_t *norm_w, const uint32_t *params) {
     const unsigned blocks = cols / 256;
     const unsigned vecs = fmt ? 53 : 37;
     const size_t stride = (size_t)blocks * (fmt ? 210 : 144);
-    const size_t bytes = 288ULL * blocks * vecs * 4;
+    const size_t base = 288ULL * blocks * vecs * 4;
+    const size_t bytes = base + (norm_w ? 8192ULL * 4 + 128 : 0);
     const size_t align = 2u << 20;
     const size_t span = (bytes + align - 1) & ~(align - 1);
     if (!wide_arena_attempted) wide_arena_init();
@@ -285,6 +341,12 @@ static uint32_t hc_pack_di(const uint8_t *down, const uint8_t *inject,
     if (fmt) ocdsp_pack_q6k_53_rows(buf + down_bytes, tail, cols, 32);
     else ocdsp_pack_q4k_rows(buf + down_bytes, tail, cols, 32);
     free(tail);
+    if (norm_w) {
+        memcpy(buf + base, norm_w, 8192ULL * 4);
+        uint32_t *hdr = (uint32_t *)(buf + base + 8192ULL * 4);
+        memset(hdr, 0, 128);
+        memcpy(hdr, params, 5 * sizeof(uint32_t));
+    }
     if (!arena_slot) madvise(buf, span, MADV_COLLAPSE);
     struct open_cdsp_map_req req = {.user_addr = (uintptr_t)buf, .size = span};
     int rc = ioctl(g_fd, OPEN_CDSP_IOC_MAP_WEIGHTS, &req);
@@ -332,20 +394,27 @@ static uint32_t hc_pack_up(const uint8_t *up, unsigned rows, unsigned fmt,
 
 static struct hc_entry *hc_get_entry(const struct ggml_tensor *down,
                                      const struct ggml_tensor *inject,
-                                     const struct ggml_tensor *up) {
+                                     const struct ggml_tensor *up,
+                                     const void *norm_w, const uint32_t *params) {
     unsigned di_fmt = down->type == GGML_TYPE_Q6_K && dense_packed;
     unsigned up_fmt = up->type == GGML_TYPE_Q6_K && dense_packed;
     for (size_t i = 0; i < hc_count; i++) {
         struct hc_entry *e = hc_cache + i;
         if (e->down == down->data && e->inject == inject->data &&
-            e->up == up->data && e->di_fmt == di_fmt && e->up_fmt == up_fmt) return e;
+            e->up == up->data && e->di_fmt == di_fmt && e->up_fmt == up_fmt &&
+            e->norm == norm_w &&
+            (!norm_w || !params || !memcmp(e->params, params, 5 * sizeof(uint32_t))))
+            return e;
     }
     if (hc_count >= sizeof(hc_cache) / sizeof(*hc_cache)) return 0;
     struct hc_entry e = {0};
     e.down = down->data; e.inject = inject->data; e.up = up->data;
-    e.di_fmt = di_fmt; e.up_fmt = up_fmt;
+    e.di_fmt = di_fmt; e.up_fmt = up_fmt; e.norm = norm_w;
+    if (params) memcpy(e.params, params, 5 * sizeof(uint32_t));
+    e.di_len_base = (uint32_t)(288ULL * 32 * (di_fmt ? 53 : 37) * 4);
     e.di_handle = hc_pack_di((const uint8_t *)down->data, (const uint8_t *)inject->data,
-                             8192, di_fmt, &e.di_len);
+                             8192, di_fmt, &e.di_len,
+                             norm_w ? (const uint8_t *)norm_w : NULL, params);
     if (!e.di_handle) return 0;
     e.up_handle = hc_pack_up((const uint8_t *)up->data, 8192, up_fmt, &e.up_len);
     if (!e.up_handle) {
@@ -356,6 +425,37 @@ static struct hc_entry *hc_get_entry(const struct ggml_tensor *down,
     return hc_cache + hc_count++;
 }
 
+static void hc_n2_verify(const struct open_cdsp_graph *graph,
+                         const void *xdata, int super,
+                         const float *ref_up, size_t up_elems,
+                         const float *ref_inj) {
+    struct open_cdsp_graph g1 = {0};
+    g1.count = 1;
+    g1.nodes[0].u.nn = graph->nodes[0].u.nn;
+    g1.nodes[0].u.nn.aux0 &= ~8u;
+    g1.nodes[0].u.nn.bufs[2].len = 8192u * 4u;
+    g1.nodes[0].u.nn.bufs[3].len = 8192u * 4u;
+    g1.nodes[0].u.nn.bufs[4].offset = CDSP_Y_OFF + 8192u * 4u;
+    g1.nodes[0].u.nn.bufs[4].len = 128u;
+    for (int t = 0; t < 2; t++) {
+        memcpy(g_arena + CDSP_X_OFF, (const char *)xdata + (size_t)t * 8192 * 4, 8192 * 4);
+        int rc = open_cdsp_npu_ioctl(OPEN_CDSP_IOC_NN_GRAPH, &g1);
+        if (rc || g1.completed != 1) {
+            fprintf(stderr, "N2_VERIFY HC error super=%d t=%d rc=%d completed=%u\n",
+                    super, t, rc, g1.completed);
+            return;
+        }
+        n2v_add(&n2v_hc_err, &n2v_hc_norm, &n2v_hc_max,
+                (const float *)(g_arena + CDSP_Y_OFF),
+                ref_up + (size_t)t * up_elems, up_elems);
+        n2v_add(&n2v_hc_err, &n2v_hc_norm, &n2v_hc_max,
+                (const float *)(g_arena + CDSP_Y_OFF + 8192u * 4u),
+                ref_inj + (size_t)t * 4, 4);
+    }
+    n2v_hc_calls++;
+    if (super) n2v_hc_super_calls++;
+}
+
 static int hc_run(const struct ggml_tensor *down_node,
                   const struct ggml_tensor *inject_node,
                   float scale_s, float scale_b, enum ggml_unary_op unary,
@@ -363,8 +463,13 @@ static int hc_run(const struct ggml_tensor *down_node,
     const struct ggml_tensor *down = down_node->src[0];
     const struct ggml_tensor *inject = inject_node->src[0];
     const struct ggml_tensor *up = up_node->src[0];
-    struct hc_entry *e = hc_get_entry(down, inject, up);
+    struct hc_entry *e = hc_get_entry(down, inject, up, NULL, NULL);
     if (!e) return -1;
+    const int nrows = (int)ggml_nrows(down_node);
+    if (nrows != 1 && nrows != 2) return -1;
+    const size_t x_bytes = (size_t)8192 * 4 * nrows;
+    const size_t inj_off = CDSP_Y_OFF + x_bytes;
+    const size_t trace_off = inj_off + (size_t)(nrows == 2 ? 8 : 4) * 4;
     uint32_t s_bits, b_bits, aux1;
     memcpy(&s_bits, &scale_s, 4);
     memcpy(&b_bits, &scale_b, 4);
@@ -375,14 +480,14 @@ static int hc_run(const struct ggml_tensor *down_node,
     graph.count = 1;
     graph.nodes[0].u.nn = (struct open_cdsp_nn_op){
         .op = OPEN_CDSP_NN_HC_FUSED, .n = 8192, .count = 256,
-        .aux0 = e->di_fmt | (e->up_fmt << 1), .aux1 = aux1,
+        .aux0 = e->di_fmt | (e->up_fmt << 1) | (nrows == 2 ? 8u : 0u), .aux1 = aux1,
         .fparam0 = s_bits, .fparam1 = b_bits,
         .bufs = {
             {.handle = e->di_handle, .len = e->di_len},
             {.handle = e->up_handle, .len = e->up_len},
-            {.offset = CDSP_X_OFF, .len = 8192 * 4},
-            {.offset = CDSP_Y_OFF, .len = 8192 * 4},
-            {.offset = CDSP_Y_OFF + 8192 * 4, .len = 128},
+            {.offset = CDSP_X_OFF, .len = (uint32_t)x_bytes},
+            {.offset = CDSP_Y_OFF, .len = (uint32_t)x_bytes},
+            {.offset = (uint32_t)inj_off, .len = 128},
             {0}
         }
     };
@@ -391,9 +496,9 @@ static int hc_run(const struct ggml_tensor *down_node,
         hc_trace_env = e && *e && strcmp(e, "0") != 0;
     }
     uint64_t t0 = token_stats_enabled() ? token_now_ns() : 0;
-    memcpy(g_arena + CDSP_X_OFF, down_node->src[1]->data, 8192 * 4);
+    memcpy(g_arena + CDSP_X_OFF, down_node->src[1]->data, x_bytes);
     uint64_t t1 = token_stats_enabled() ? token_now_ns() : 0;
-    int rc = ioctl(g_fd, OPEN_CDSP_IOC_NN_GRAPH, &graph);
+    int rc = open_cdsp_npu_ioctl(OPEN_CDSP_IOC_NN_GRAPH, &graph);
     uint64_t t2 = token_stats_enabled() ? token_now_ns() : 0;
     if (rc || graph.completed != 1) {
         if (token_stats_enabled()) {
@@ -406,12 +511,16 @@ static int hc_run(const struct ggml_tensor *down_node,
         return -1;
     }
     if (hc_trace_env) {
-        const uint32_t *tr = (const uint32_t *)(g_arena + CDSP_Y_OFF + 8192 * 4 + 16);
-        for (int j = 0; j < 12; j++) hc_phase[j] += tr[j];
+        const uint32_t *tr = (const uint32_t *)(g_arena + trace_off);
+        for (int j = 0; j < 16; j++) hc_phase[j] += tr[j];
         hc_trace_calls++;
     }
-    memcpy(up_node->data, g_arena + CDSP_Y_OFF, 8192 * 4);
-    memcpy(inject_node->data, g_arena + CDSP_Y_OFF + 8192 * 4, 4 * 4);
+    memcpy(up_node->data, g_arena + CDSP_Y_OFF, x_bytes);
+    memcpy(inject_node->data, g_arena + inj_off, (size_t)4 * 4 * nrows);
+    if (nrows == 2 && n2_verify_on())
+        hc_n2_verify(&graph, down_node->src[1]->data, 0,
+                     (const float *)up_node->data, 8192,
+                     (const float *)inject_node->data);
     uint64_t t3 = token_stats_enabled() ? token_now_ns() : 0;
     if (token_stats_enabled()) {
         stat_calls[ST_HC]++;
@@ -424,6 +533,109 @@ static int hc_run(const struct ggml_tensor *down_node,
         hc_ioctl_ns += t2 - t1;
     }
     hc_calls++;
+    hc_projections += 3;
+    hc_cycles += graph.total_cycles;
+    hc_bytes += e->di_len + e->up_len;
+    return 0;
+}
+
+static int hc_run_super(const struct ggml_tensor *rn_node,
+                        const struct ggml_tensor *down_node,
+                        const struct ggml_tensor *inject_node,
+                        float scale_s, float scale_b, enum ggml_unary_op unary,
+                        const struct ggml_tensor *up_node,
+                        const struct ggml_tensor *mixed_node) {
+    const struct ggml_tensor *down = down_node->src[0];
+    const struct ggml_tensor *inject = inject_node->src[0];
+    const struct ggml_tensor *up = up_node->src[0];
+    const struct ggml_tensor *norm = rn_node->src[1];
+    float eps, mix_scale;
+    memcpy(&eps, rn_node->op_params, 4);
+    memcpy(&mix_scale, (const char *)mixed_node->op_params + 4, 4);
+    uint32_t params[5], s_bits, b_bits, aux1;
+    memcpy(&s_bits, &scale_s, 4);
+    memcpy(&b_bits, &scale_b, 4);
+    memcpy(&params[0], &eps, 4);
+    memcpy(&params[1], &mix_scale, 4);
+    params[2] = (uint32_t)(up_node->ne[0] / mixed_node->ne[0]);
+    params[3] = (uint32_t)mixed_node->op_params[0];
+    params[4] = (uint32_t)rn_node->op_params[1];
+    struct hc_entry *e = hc_get_entry(down, inject, up, norm->data, params);
+    if (!e) return -1;
+    const int nrows = (int)ggml_nrows(rn_node);
+    if (nrows != 1 && nrows != 2) return -1;
+    const size_t x_bytes = (size_t)8192 * 4 * nrows;
+    const size_t y_bytes = nrows == 2 ? (size_t)2048 * 4 * nrows : (size_t)8192 * 4;
+    const size_t inj_off = CDSP_Y_OFF + y_bytes;
+    const size_t trace_off = inj_off + (size_t)(nrows == 2 ? 8 : 4) * 4;
+    const int dump = hc_super_dump && nrows == 1;
+    if (unary == GGML_UNARY_OP_SIGMOID) aux1 = 7;
+    else if (unary == GGML_UNARY_OP_SILU) aux1 = 10;
+    else return -1;
+    struct open_cdsp_graph graph = {0};
+    graph.count = 1;
+    graph.nodes[0].u.nn = (struct open_cdsp_nn_op){
+        .op = OPEN_CDSP_NN_HC_FUSED, .n = 8192, .count = 256,
+        .aux0 = e->di_fmt | (e->up_fmt << 1) | 4 | (nrows == 2 ? 8u : 0u), .aux1 = aux1,
+        .fparam0 = s_bits, .fparam1 = b_bits,
+        .bufs = {
+            {.handle = e->di_handle, .len = e->di_len},
+            {.handle = e->up_handle, .len = e->up_len},
+            {.offset = CDSP_X_OFF, .len = (uint32_t)x_bytes},
+            {.offset = CDSP_Y_OFF, .len = (uint32_t)y_bytes},
+            {.offset = (uint32_t)inj_off,
+             .len = dump ? 128u + 8192u * 4u + 1024u : 128u},
+            {0}
+        }
+    };
+    if (hc_trace_env < 0) {
+        const char *te = getenv("OPEN_CDSP_HC_TRACE");
+        hc_trace_env = te && *te && strcmp(te, "0") != 0;
+    }
+    uint64_t t0 = token_stats_enabled() ? token_now_ns() : 0;
+    memcpy(g_arena + CDSP_X_OFF, rn_node->src[0]->data, x_bytes);
+    uint64_t t1 = token_stats_enabled() ? token_now_ns() : 0;
+    int rc = open_cdsp_npu_ioctl(OPEN_CDSP_IOC_NN_GRAPH, &graph);
+    uint64_t t2 = token_stats_enabled() ? token_now_ns() : 0;
+    if (rc || graph.completed != 1) {
+        if (token_stats_enabled()) {
+            stat_calls[ST_HC]++;
+            stat_copy_ns[ST_HC] += t1 - t0;
+            stat_ioctl_ns[ST_HC] += t2 - t1;
+            hc_copy_in_ns += t1 - t0;
+            hc_ioctl_ns += t2 - t1;
+        }
+        return -1;
+    }
+    if (hc_trace_env) {
+        const uint32_t *tr = (const uint32_t *)(g_arena + trace_off);
+        for (int j = 0; j < 16; j++) hc_phase[j] += tr[j];
+        hc_trace_calls++;
+    }
+    memcpy(mixed_node->data, g_arena + CDSP_Y_OFF, (size_t)ggml_nelements(mixed_node) * 4);
+    memcpy(inject_node->data, g_arena + inj_off, (size_t)4 * 4 * nrows);
+    if (nrows == 2 && n2_verify_on())
+        hc_n2_verify(&graph, rn_node->src[0]->data, 1,
+                     (const float *)mixed_node->data, 2048,
+                     (const float *)inject_node->data);
+    if (dump) {
+        memcpy((void *)rn_node->data, g_arena + inj_off + 128,
+               8192 * 4);
+        memcpy(hc_super_rank,
+               g_arena + inj_off + 128 + 8192 * 4, 256 * 4);
+    }
+    uint64_t t3 = token_stats_enabled() ? token_now_ns() : 0;
+    if (token_stats_enabled()) {
+        stat_calls[ST_HC]++;
+        stat_projections[ST_HC] += 3;
+        stat_ioctl_ns[ST_HC] += t2 - t1;
+        stat_copy_ns[ST_HC] += (t1 - t0) + (t3 - t2);
+        stat_cycles[ST_HC] += graph.total_cycles;
+        hc_copy_in_ns += t1 - t0;
+        hc_copy_out_ns += t3 - t2;
+        hc_ioctl_ns += t2 - t1;
+    }
+    hc_calls++; hc_super_calls++;
     hc_projections += 3;
     hc_cycles += graph.total_cycles;
     hc_bytes += e->di_len + e->up_len;
@@ -465,16 +677,18 @@ static void wide_print_groups(void) {
         if (hc_trace_calls) {
             double d = (double)hc_trace_calls;
             double sum = 0;
-            for (int j = 0; j < 11; j++) sum += hc_phase[j] / d;
+            for (int j = 0; j < 13; j++) sum += hc_phase[j] / d;
             fprintf(stderr, "CDSP_HC_PHASE calls=%llu graph_cyc=%.1f "
                     "setup=%.1f xdma=%.1f quantx=%.1f diwait=%.1f down=%.1f "
-                    "actquant=%.1f upwait=%.1f up=%.1f ydma=%.1f injdma=%.1f endsync=%.1f sum=%.1f\n",
+                    "actquant=%.1f upwait=%.1f up=%.1f ydma=%.1f injdma=%.1f endsync=%.1f "
+                    "rmsnorm=%.1f mix=%.1f sum=%.1f\n",
                     (unsigned long long)hc_trace_calls,
                     hc_calls ? (double)hc_cycles / (double)hc_calls : 0.0,
                     hc_phase[0] / d, hc_phase[1] / d, hc_phase[2] / d,
                     hc_phase[3] / d, hc_phase[4] / d, hc_phase[5] / d,
                     hc_phase[6] / d, hc_phase[7] / d, hc_phase[8] / d,
-                    hc_phase[9] / d, hc_phase[10] / d, sum);
+                    hc_phase[9] / d, hc_phase[10] / d,
+                    hc_phase[11] / d, hc_phase[12] / d, sum);
         }
     }
 }
