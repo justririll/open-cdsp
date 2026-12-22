@@ -276,11 +276,14 @@ static inline void fsr_mark(uint32_t v) {
 }
 static inline void fsr_mark_row(uint32_t r, uint32_t v) {
     uint32_t t = fsr_htid();
-    if (t < 4) { fsr_sh()->row[t] = r; fsr_sh()->sub[t] = v; fsr_diag_publish(t); }
+    if (t < 4) { fsr_sh()->row[t] = r; fsr_sh()->sub[t] = v; }
 }
 static inline void fsr_mark_dma(uint32_t v) {
     uint32_t t = fsr_htid();
-    if (t < 4) { fsr_sh()->dma[t] = v; fsr_diag_publish(t); }
+    if (t < 4) {
+        fsr_sh()->dma[t] = v;
+        if (v == 4u) fsr_diag_publish(t);
+    }
 }
 #else
 static inline void fsr_mark(uint32_t v) { (void)v; }
@@ -291,24 +294,25 @@ static inline void fsr_mark_dma(uint32_t v) { (void)v; }
 static inline void fsr_hmx_lock(void) {
 #if FSR_TRACE
     uint32_t t = fsr_htid();
-    if (t < 4) { fsr_sh()->lockst[t] = 1; fsr_diag_publish(t); }
+    uint32_t spins = 0;
 #endif
-    while (__atomic_exchange_n(fsr_lock(), 1u, __ATOMIC_ACQUIRE) != 0u)
-        asm volatile("pause(#16)" ::: "memory");
+    while (__atomic_exchange_n(fsr_lock(), 1u, __ATOMIC_ACQUIRE) != 0u) {
 #if FSR_TRACE
-    if (t < 4) { fsr_sh()->lockst[t] = 2; fsr_diag_publish(t); }
+        if (++spins == 64u && t < 4) { fsr_sh()->lockst[t] = 1; fsr_diag_publish(t); }
+#endif
+        asm volatile("pause(#16)" ::: "memory");
+    }
+#if FSR_TRACE
+    if (t < 4) fsr_sh()->lockst[t] = 2;
 #endif
 }
 static inline void fsr_hmx_unlock(void) {
 #if FSR_TRACE
     uint32_t t = fsr_htid();
-    if (t < 4) { fsr_sh()->lockst[t] = 3; fsr_diag_publish(t); }
+    if (t < 4) fsr_sh()->lockst[t] = 0;
 #endif
     __atomic_exchange_n(fsr_lock(), 0u, __ATOMIC_RELEASE);
     asm volatile("syncht" ::: "memory");
-#if FSR_TRACE
-    if (t < 4) { fsr_sh()->lockst[t] = 0; fsr_diag_publish(t); }
-#endif
 }
 
 /* Builds the -1/+1 shifted blocks of one row (G blocks, cbs 32-ch blocks).
