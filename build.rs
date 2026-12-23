@@ -10,6 +10,8 @@ fn main() {
     println!("cargo:rerun-if-changed=npusr_bare/hmx_ops.S");
     println!("cargo:rerun-if-changed=npusr_bare/nn_ops.c");
     println!("cargo:rerun-if-changed=npusr_bare/moe.h");
+    println!("cargo:rerun-if-changed=npusr_bare/hmx_prefill.h");
+    println!("cargo:rerun-if-changed=npusr_bare/hmx_moe.h");
     println!("cargo:rerun-if-changed=npusr_bare/fsr_lite.c");
     println!("cargo:rerun-if-changed=npusr_bare/fsr_lite_weights_layout.h");
 
@@ -52,7 +54,7 @@ fn main() {
     let status = Command::new(&clang)
         .args(env::var_os("CARGO_FEATURE_MOE_TRACE").map(|_| "-DOCDSP_MOE_TRACE"))
         .args([
-            "-mv73", "-mhvx", "-mhvx-length=128B", "-mhmx",
+            "-mv73", "-mhvx", "-mhvx-length=128B", "-mhmx", "-mhvx-ieee-fp",
             "-O3", "-G0", "-ffreestanding", "-fno-builtin",
             "-c", "npusr_bare/nn_ops.c",
             "-o", nn_o.to_str().unwrap(),

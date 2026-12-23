@@ -9,10 +9,10 @@ pub(super) const PAGE_64K: u32 = 2;
 pub(super) const PAGE_4M: u32 = 5;
 pub(super) const PAGE_16M: u32 = 6;
 
-/// First JTLB slot available for dynamic 16 MB mappings (static pages use 0..17).
-pub(super) const DYN_TLB_BASE: u32 = 18;
-/// Number of dynamic 16 MB JTLB slots (slots 18..63).
-pub(super) const DYN_TLB_SLOTS: u32 = 46;
+/// First JTLB slot available for dynamic 16 MB mappings (static pages use 0..18).
+pub(super) const DYN_TLB_BASE: u32 = 19;
+/// Number of dynamic 16 MB JTLB slots (slots 19..63).
+pub(super) const DYN_TLB_SLOTS: u32 = 45;
 
 /// TLB cacheability attributes.
 pub(super) const CACHE_UNCACHED: u32 = 4;    // Device (MMIO/mailbox)
@@ -174,7 +174,7 @@ pub(super) unsafe fn init_mmu_and_caches() -> u32 {
         //    [7] 0x3100_0000 (4 MB)   : VTCM lower half (R+W, uncached)
         //    [8] 0x3140_0000 (4 MB)   : VTCM upper half (R+W, uncached)
         //    [9] 0x8b90_8000 (16 KB)  : .kernels (R+X, L1+L2 WB cached)
-        //    [12..14] 192 KB .npusr, [15..16] 128 KB .npusr_data, [17] 64 KB .fsr
+        //    [12..15] 256 KB .npusr, [16..17] 128 KB .npusr_data, [18] 64 KB .fsr
         let entries: [(u32, u32); 6] = [
             make_tlb_id(0x8b90_0000, PAGE_16K, 0xE, CACHE_L1_L2_WB),
             make_tlb_id(0x8b90_4000, PAGE_16K, 0x6, CACHE_UNCACHED),
@@ -199,21 +199,23 @@ pub(super) unsafe fn init_mmu_and_caches() -> u32 {
         tlbw(10, x_hi, x_lo);
         let (k2_hi, k2_lo) = make_tlb_id(0x8b90_C000, PAGE_16K, 0xE, CACHE_L1_L2_WB);
         tlbw(11, k2_hi, k2_lo);
-        // [12..14] 0x8b93_0000..0x8b96_0000 (192 KB): .npusr code/rodata (R+X, L1+L2 WB)
-        // [15..16] 0x8b96_0000..0x8b98_0000 (128 KB): .npusr_data/bss (R+W, L1+L2 WB)
+        // [12..15] 0x8b93_0000..0x8b97_0000 (256 KB): .npusr code/rodata (R+X, L1+L2 WB)
+        // [16..17] 0x8b97_0000..0x8b99_0000 (128 KB): .npusr_data/bss (R+W, L1+L2 WB)
         let (n0_hi, n0_lo) = make_tlb_id(0x8b93_0000, PAGE_64K, 0xE, CACHE_L1_L2_WB);
         tlbw(12, n0_hi, n0_lo);
         let (n1_hi, n1_lo) = make_tlb_id(0x8b94_0000, PAGE_64K, 0xE, CACHE_L1_L2_WB);
         tlbw(13, n1_hi, n1_lo);
         let (n2_hi, n2_lo) = make_tlb_id(0x8b95_0000, PAGE_64K, 0xE, CACHE_L1_L2_WB);
         tlbw(14, n2_hi, n2_lo);
-        let (nd0_hi, nd0_lo) = make_tlb_id(0x8b96_0000, PAGE_64K, 0x7, CACHE_L1_L2_WB);
-        tlbw(15, nd0_hi, nd0_lo);
-        let (nd1_hi, nd1_lo) = make_tlb_id(0x8b97_0000, PAGE_64K, 0x7, CACHE_L1_L2_WB);
-        tlbw(16, nd1_hi, nd1_lo);
-        // [17] 0x8b98_0000..0x8b99_0000 (64 KB) : .fsr FSR Lite code (R+X, L1+L2 WB)
-        let (fr_hi, fr_lo) = make_tlb_id(0x8b98_0000, PAGE_64K, 0xE, CACHE_L1_L2_WB);
-        tlbw(17, fr_hi, fr_lo);
+        let (n3_hi, n3_lo) = make_tlb_id(0x8b96_0000, PAGE_64K, 0xE, CACHE_L1_L2_WB);
+        tlbw(15, n3_hi, n3_lo);
+        let (nd0_hi, nd0_lo) = make_tlb_id(0x8b97_0000, PAGE_64K, 0x7, CACHE_L1_L2_WB);
+        tlbw(16, nd0_hi, nd0_lo);
+        let (nd1_hi, nd1_lo) = make_tlb_id(0x8b98_0000, PAGE_64K, 0x7, CACHE_L1_L2_WB);
+        tlbw(17, nd1_hi, nd1_lo);
+        // [18] 0x8b99_0000..0x8b9a_0000 (64 KB) : .fsr FSR Lite code (R+X, L1+L2 WB)
+        let (fr_hi, fr_lo) = make_tlb_id(0x8b99_0000, PAGE_64K, 0xE, CACHE_L1_L2_WB);
+        tlbw(18, fr_hi, fr_lo);
         isync();
 
         // 4. Enable MMU (bit 0), L1 I$ (bit 1), L1 D$ (bit 2), PCYCLE (bit 6),

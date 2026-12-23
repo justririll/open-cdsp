@@ -13,15 +13,39 @@ unsafe extern "C" {
     fn ocdsp_hc_activate(inp: u32, out: u32, n: u32, scale_bits: u32, bias_bits: u32, unary: u32);
     fn ocdsp_moe_matrix(op: i32, w: u32, dst: u32, x: u32);
     fn ocdsp_moe_matrix_n2(op: i32, w: u32, dst0: u32, dst1: u32, x0: u32, x1: u32);
+    fn ocdsp_moe_matrix_n2_slots(op: i32, w: u32, dst0: u32, dst1: u32,
+                                 x0: u32, x1: u32, s0: i32, s1: i32);
     fn ocdsp_moe_matrix_hc1(fmt: i32, blocks: i32, w: u32, dst: u32, x: u32, part: u32);
     fn ocdsp_moe_matrix_hc1_n2(fmt: i32, blocks: i32, w: u32, dst0: u32, dst1: u32,
                                part0: u32, part1: u32);
     fn ocdsp_moe_route(x: u32, scores: u32, shared: u32, ids: *mut u32);
     fn ocdsp_moe_activate(pair: u32, tmp: u32, limit: u32, weights: u32, shared: u32);
     fn ocdsp_moe_accum(down: u32, dst: u32, route: i32);
+    fn ocdsp_moe_matrix_x(op: i32, w: u32, dst: u32, x: u32, xb: u32, kb: u32);
+    fn ocdsp_moe_matrix_n2_x(op: i32, w: u32, dst0: u32, dst1: u32,
+                             x0: u32, x1: u32, xb0: u32, xb1: u32,
+                             kb0: u32, kb1: u32);
+    fn ocdsp_moe_prepare_x(x: u32, q: u32, kb: u32, blocks: u32);
+    fn ocdsp_moe_activate_x(pair: u32, tmp: u32, limit: u32, weights: u32,
+                            shared: u32, ydst: u32);
+    fn ocdsp_moe_stage_x(slot: u32, xsrc: u32, kbsrc: u32);
+    fn ocdsp_moe_stage_y(slot: u32, ysrc: u32);
+    fn ocdsp_moe_route_x(x: u32, logits: u32, gate: u32, ids: u32,
+                         shared_out: u32, prob_out: u32);
+    fn ocdsp_moe_accum_scale_bits(down: u32, dst: u32, scale_bits: u32, accumulate: u32);
     fn ocdsp_hc_rmsnorm(x: *mut f32, w: *const f32, n: u32, eps_bits: u32);
     fn ocdsp_hc_mix(up: *const f32, xn: *const f32, dst: *mut f32,
                     ne0: u32, nsum: u32, scale_bits: u32);
+    fn ocdsp_hmx_activate(x: *const f32, nrows: u32, cols: u32) -> i32;
+    fn ocdsp_hmx_dense(w: *const u8, rows: u32, cols: u32, fmt: u32,
+                       nrows: u32, y_arena: u32) -> i32;
+    fn ocdsp_moe_hmx_prefill(va0: u32, va1: u32, va2: u32, va3: u32,
+                             input: u32, output: u32, nrows: u32,
+                             q6: u32, limit: u32) -> i32;
+    fn ocdsp_hmx_hc(di_w: *const u8, up_w: *const u8, nrows: u32,
+                    di_fmt53: u32, up_fmt53: u32, super_mode: i32,
+                    unary: u32, scale_bits: u32, bias_bits: u32,
+                    x_arena: u32, yup_arena: u32, yinj_arena: u32) -> i32;
 }
 
 const RAW: u32 = 0x3100_0000;
@@ -56,12 +80,14 @@ unsafe fn issue_pair(ptr: *mut UdmaDesc0, src: [u32; 2], dst: [u32; 2], size: [u
 #[inline(never)]
 #[unsafe(link_section = ".npusr_rust")]
 pub(crate) unsafe fn run(input: u32, output: u32, q6: u32) -> (u32, u32) {
-    let arena = 0x8c00_0000..=0x8d00_0000 - 8192;
-    if !arena.contains(&input) || !arena.contains(&output) || (input | output) & 127 != 0 || q6 > 3 {
+    let nrows_hdr = ((q6 >> 1) & 511) + 1;
+    let span_hdr = nrows_hdr * 8192;
+    let arena = 0x8c00_0000..=0x8d00_0000 - span_hdr;
+    if !arena.contains(&input) || !arena.contains(&output) || (input | output) & 127 != 0 || q6 > 1023 {
         return (0xdead_0001, 0);
     }
-    if q6 & 2 != 0 { return run_n2(input, output, q6); }
-    if q6 > 1 { return (0xdead_0001, 0); }
+    if nrows_hdr >= 5 { return run_prefill(input, output, q6); }
+    if q6 >= 2 { return run_multi(input, output, q6); }
     unsafe {
         // The diagnostic hook reserves 775 additional vectors after the result.
         #[cfg(feature = "moe-trace")]
@@ -215,28 +241,28 @@ pub(crate) unsafe fn run(input: u32, output: u32, q6: u32) -> (u32, u32) {
     }
 }
 
-// Two-token MoE with shared weight DMA and expert deduplication.
+// Multi-token MoE with shared weight DMA and expert deduplication.
+// flags = shared_q6 | ((nrows - 1) << 1), nrows in 2..4.
 #[inline(never)]
 #[unsafe(link_section = ".npusr_rust")]
-unsafe fn run_n2(input: u32, output: u32, flags: u32) -> (u32, u32) {
-    let arena = 0x8c00_0000..=0x8d00_0000 - 16384;
-    if flags > 3 || !arena.contains(&input) || !arena.contains(&output)
+unsafe fn run_multi(input: u32, output: u32, flags: u32) -> (u32, u32) {
+    let q6 = flags & 1;
+    let nrows = (((flags >> 1) & 3) + 1) as usize;
+    let span = (nrows as u32) * 8192;
+    let arena = 0x8c00_0000..=0x8d00_0000 - span;
+    if flags > 7 || nrows < 2 || !arena.contains(&input) || !arena.contains(&output)
         || (input | output) & 127 != 0 {
         return (0xdead_0001, 0);
     }
-    let q6 = flags & 1;
     unsafe {
-        const X0: u32 = RAW + 0x8000;
-        const X1: u32 = X0 + 8192;
-        const SCORES0: u32 = RAW + 0xC000;
-        const SCORES1: u32 = RAW + 0xC400;
-        const ACC0: u32 = RAW + 0xD000;
-        const ACC1: u32 = RAW + 0xF000;
-        const PAIR0: u32 = RAW + 0x11000;
-        const PAIR1: u32 = RAW + 0x12000;
-        const TMP2: u32 = RAW + 0x13000;
-        const DOWN2: u32 = RAW + 0x14000;
-        const SCRATCH: u32 = RAW + 0x20000; // 9 x 2048 f32 down/bonus staging (token 1)
+        const X: u32 = RAW + 0x8000;
+        const SCORES: u32 = RAW + 0x10000;
+        const ACC: u32 = RAW + 0x14000;
+        const PAIR_A: u32 = RAW + 0x1C000;
+        const PAIR_B: u32 = RAW + 0x1D000;
+        const TMP: u32 = RAW + 0x1E000;
+        const DOWN_TMP: u32 = RAW + 0x20000;
+        const ROUTE: u32 = RAW + 0x22000;
         syncht();
         ensure_hmx_ssr();
         invalidate_vtcm_cache();
@@ -256,50 +282,75 @@ unsafe fn run_n2(input: u32, output: u32, flags: u32) -> (u32, u32) {
         let desc = dma_desc(0);
         let mut chain = core::mem::MaybeUninit::<[UdmaDesc0; 2]>::uninit();
         let ptr = chain.as_mut_ptr() as *mut UdmaDesc0;
-        dma_issue(desc, input, 16384, X0);
+        dma_issue(desc, input, span, X);
         dma_wait();
-        // Router weights are fetched once for both tokens.
+        // Router weights are fetched once for all tokens.
         dma_issue(desc, va[3], M, BANK[0]);
-        ocdsp_moe_select(0);
-        ocdsp_dense_prepare(X0, 0);
-        ocdsp_moe_select(1);
-        ocdsp_dense_prepare(X1, 0);
+        for t in 0..nrows {
+            ocdsp_moe_select(t as u32);
+            ocdsp_dense_prepare(X + (t as u32) * 8192, 0);
+        }
         dma_wait();
         dma_issue(desc, va[3]+M, M+8192, BANK[0]+M);
-        ocdsp_moe_matrix_n2(5, BANK[0], SCORES0, SCORES1, X0, X1);
+        let mut p = 0usize;
+        while p + 1 < nrows {
+            let a = p as u32;
+            ocdsp_moe_matrix_n2_slots(5, BANK[0],
+                SCORES + a * 0x400, SCORES + (a + 1) * 0x400,
+                X + a * 8192, X + (a + 1) * 8192, 0, 0);
+            p += 2;
+        }
+        if p < nrows {
+            let a = p as u32;
+            ocdsp_moe_matrix(5, BANK[0], SCORES + a * 0x400, X + a * 8192);
+        }
         dma_wait();
         let shared = va[3]+2*M+8192;
         issue_pair(ptr, [shared, shared+Q4K], [BANK[1], BANK[1]+M], [Q4K; 2]);
-        ocdsp_moe_matrix_n2(6, BANK[0], SCORES0, SCORES1, X0, X1);
-        let mut ids0 = [0u32; 8];
-        let mut ids1 = [0u32; 8];
-        ocdsp_moe_select(0);
-        ocdsp_moe_route(X0, SCORES0, BANK[0]+2*M, ids0.as_mut_ptr());
-        ocdsp_moe_select(1);
-        ocdsp_moe_route(X1, SCORES1, BANK[0]+2*M, ids1.as_mut_ptr());
-        dma_wait();
-        for i in 0..8 {
-            if ids0[i] >= 256 || ids1[i] >= 256 { return (0xdead_0001, 0); }
-            write_volatile(base.add(16+i), ids0[i]);
-            write_volatile(base.add(25+i), ids1[i]);
+        p = 0;
+        while p + 1 < nrows {
+            let a = p as u32;
+            ocdsp_moe_matrix_n2_slots(6, BANK[0],
+                SCORES + a * 0x400, SCORES + (a + 1) * 0x400,
+                X + a * 8192, X + (a + 1) * 8192, 0, 0);
+            p += 2;
         }
-        // Union of routed experts, preserving each token's route slot.
-        let mut uniq_id = [0u32; 16];
-        let mut uniq_r0 = [-1i32; 16];
-        let mut uniq_r1 = [-1i32; 16];
-        let mut u_cnt = 0usize;
-        for t in 0..2 {
+        if p < nrows {
+            let a = p as u32;
+            ocdsp_moe_matrix(6, BANK[0], SCORES + a * 0x400, X + a * 8192);
+        }
+        let mut ids = [0u32; 32];
+        for t in 0..nrows {
+            let a = t as u32;
+            ocdsp_moe_select(a);
+            let mut row = [0u32; 8];
+            ocdsp_moe_route(X + a * 8192, SCORES + a * 0x400,
+                            BANK[0]+2*M, row.as_mut_ptr());
             for j in 0..8 {
-                let id = if t == 0 { ids0[j] } else { ids1[j] };
+                if row[j] >= 256 { return (0xdead_0001, 0); }
+                ids[t*8 + j] = row[j];
+                if t == 0 { write_volatile(base.add(16+j), row[j]); }
+            }
+        }
+        dma_wait();
+        // Union of routed experts with per-token route slots.
+        let mut uniq = [0u32; 32];
+        let mut umask = [0u8; 32];
+        let mut uslot = [[8u8; 4]; 32];
+        let mut u_cnt = 0usize;
+        for t in 0..nrows {
+            for j in 0..8 {
+                let id = ids[t*8 + j];
                 let mut u = 0usize;
-                while u < u_cnt && uniq_id[u] != id { u += 1; }
+                while u < u_cnt && uniq[u] != id { u += 1; }
                 if u == u_cnt {
-                    uniq_id[u] = id;
-                    uniq_r0[u] = -1;
-                    uniq_r1[u] = -1;
+                    uniq[u] = id;
+                    umask[u] = 0;
+                    uslot[u] = [8u8; 4];
                     u_cnt += 1;
                 }
-                if t == 0 { uniq_r0[u] = j as i32; } else { uniq_r1[u] = j as i32; }
+                umask[u] |= 1u8 << t;
+                uslot[u][t] = j as u8;
             }
         }
         write_volatile(base.add(24), u_cnt as u32);
@@ -307,74 +358,98 @@ unsafe fn run_n2(input: u32, output: u32, flags: u32) -> (u32, u32) {
         let down_w = BANK[0] + 2*M;
         for i in 0..=u_cnt {
             let bank = BANK[(i+1)&1];
-            let (src, size, op) = if i == 0 {
+            let (src, size, down_op) = if i == 0 {
                 (shared+2*Q4K, if q6 != 0 { 1310720 } else { Q4K }, 3+q6 as i32)
             } else {
-                (va[2]+uniq_id[i-1]*Q4K, Q4K, 3)
+                (va[2]+uniq[i-1]*Q4K, Q4K, 3)
             };
             let next_bank = BANK[i&1];
-            let off = if i < u_cnt { uniq_id[i]*Q40 } else { 0 };
+            let off = if i < u_cnt { uniq[i]*Q40 } else { 0 };
             if i < u_cnt {
                 issue_pair(ptr, [src, va[0]+off], [down_w, next_bank], [size, Q40]);
             } else {
                 dma_issue(desc, src, size, down_w);
             }
-            let mode = if i == 0 { 2 } else { 1 };
-            let r0 = if i == 0 { Some(-1i32) } else if uniq_r0[i-1] >= 0 { Some(uniq_r0[i-1]) } else { None };
-            let r1 = if i == 0 { Some(-1i32) } else if uniq_r1[i-1] >= 0 { Some(uniq_r1[i-1]) } else { None };
-            if r0.is_some() && r1.is_some() {
-                ocdsp_moe_matrix_n2(mode, bank, PAIR0, PAIR1, X0, X1);
-                ocdsp_moe_matrix_n2(mode, bank+M, PAIR0+2048, PAIR1+2048, X0, X1);
-            } else if r0.is_some() {
-                ocdsp_moe_select(0);
-                ocdsp_moe_matrix(mode, bank, PAIR0, X0);
-                ocdsp_moe_matrix(mode, bank+M, PAIR0+2048, X0);
-            } else if r1.is_some() {
-                ocdsp_moe_select(1);
-                ocdsp_moe_matrix(mode, bank, PAIR1, X1);
-                ocdsp_moe_matrix(mode, bank+M, PAIR1+2048, X1);
+            let emask = if i == 0 { ((1u32 << nrows) - 1) as u8 } else { umask[i-1] };
+            let up_op = if i == 0 { 2 } else { 1 };
+            let lim = if i == 0 { 0 } else { limit };
+            let shared_flag = (i == 0) as u32;
+            let mut list = [0usize; 4];
+            let mut cnt = 0usize;
+            for t in 0..nrows {
+                if emask & (1u8 << t) != 0 { list[cnt] = t; cnt += 1; }
+            }
+            let mut k = 0usize;
+            while k < cnt {
+                let ta = list[k];
+                let a = ta as u32;
+                if k + 1 < cnt {
+                    let tb = list[k+1];
+                    let b = tb as u32;
+                    ocdsp_moe_matrix_n2_slots(up_op, bank, PAIR_A, PAIR_B,
+                        X + a*8192, X + b*8192, a as i32, b as i32);
+                    ocdsp_moe_matrix_n2_slots(up_op, bank+M, PAIR_A+2048, PAIR_B+2048,
+                        X + a*8192, X + b*8192, a as i32, b as i32);
+                    ocdsp_moe_select(a);
+                    ocdsp_moe_activate(PAIR_A, TMP, lim, bank, shared_flag);
+                    ocdsp_moe_select(b);
+                    ocdsp_moe_activate(PAIR_B, TMP, lim, bank, shared_flag);
+                    k += 2;
+                } else {
+                    ocdsp_moe_select(a);
+                    ocdsp_moe_matrix(up_op, bank, PAIR_A, X + a*8192);
+                    ocdsp_moe_matrix(up_op, bank+M, PAIR_A+2048, X + a*8192);
+                    ocdsp_moe_activate(PAIR_A, TMP, lim, bank, shared_flag);
+                    k += 1;
+                }
             }
             dma_wait();
             if i < u_cnt {
                 dma_issue(desc, va[1]+off, Q40, next_bank+M);
             }
-            let lim = if i == 0 { 0 } else { limit };
-            match (r0, r1) {
-                (Some(route0), Some(route1)) => {
-                    ocdsp_moe_select(0);
-                    ocdsp_moe_activate(PAIR0, TMP2, lim, bank, (i == 0) as u32);
-                    ocdsp_moe_select(1);
-                    ocdsp_moe_activate(PAIR1, TMP2, lim, bank, (i == 0) as u32);
-                    let slot = if route1 < 0 { 8u32 } else { route1 as u32 };
-                    ocdsp_moe_matrix_n2(op, down_w, DOWN2, SCRATCH + slot * 8192, X0, X1);
-                    ocdsp_moe_select(0);
-                    ocdsp_moe_accum(DOWN2, ACC0, route0);
+            k = 0;
+            while k < cnt {
+                let ta = list[k];
+                let a = ta as u32;
+                let sa = if i == 0 { 8usize } else { uslot[i-1][ta] as usize };
+                let da = if ta == 0 { DOWN_TMP } else {
+                    ROUTE + (((ta*9 + sa) as u32) * 0x2000)
+                };
+                if k + 1 < cnt {
+                    let tb = list[k+1];
+                    let b = tb as u32;
+                    let sb = if i == 0 { 8usize } else { uslot[i-1][tb] as usize };
+                    let db = if tb == 0 { DOWN_TMP } else {
+                        ROUTE + (((tb*9 + sb) as u32) * 0x2000)
+                    };
+                    ocdsp_moe_matrix_n2_slots(down_op, down_w, da, db,
+                        X + a*8192, X + b*8192, a as i32, b as i32);
+                    k += 2;
+                } else {
+                    ocdsp_moe_select(a);
+                    ocdsp_moe_matrix(down_op, down_w, da, X + a*8192);
+                    k += 1;
                 }
-                (Some(route0), None) => {
-                    ocdsp_moe_select(0);
-                    ocdsp_moe_activate(PAIR0, TMP2, lim, bank, (i == 0) as u32);
-                    ocdsp_moe_matrix(op, down_w, DOWN2, X0);
-                    ocdsp_moe_accum(DOWN2, ACC0, route0);
-                }
-                (None, Some(route1)) => {
-                    ocdsp_moe_select(1);
-                    ocdsp_moe_activate(PAIR1, TMP2, lim, bank, (i == 0) as u32);
-                    let slot = if route1 < 0 { 8u32 } else { route1 as u32 };
-                    ocdsp_moe_matrix(op, down_w, SCRATCH + slot * 8192, X1);
-                }
-                (None, None) => {}
+            }
+            if emask & 1 != 0 {
+                ocdsp_moe_select(0);
+                let r0 = if i == 0 { -1i32 } else { uslot[i-1][0] as i32 };
+                ocdsp_moe_accum(DOWN_TMP, ACC, r0);
             }
             if i < u_cnt { dma_wait(); }
         }
-        // Reproduce token 1's own route accumulation order for bit-exact N=1 results.
-        ocdsp_moe_select(1);
-        ocdsp_moe_accum(SCRATCH + 8 * 8192, ACC1, -1);
-        for j in 0..8u32 {
-            ocdsp_moe_accum(SCRATCH + j * 8192, ACC1, j as i32);
+        // Reproduce each token's own route accumulation order for bit-exact N=1 results.
+        for t in 1..nrows {
+            let a = t as u32;
+            let dst = ACC + a * 0x2000;
+            ocdsp_moe_select(a);
+            ocdsp_moe_accum(ROUTE + ((t*9 + 8) as u32) * 0x2000, dst, -1);
+            for j in 0..8u32 {
+                ocdsp_moe_accum(ROUTE + ((t*9 + j as usize) as u32) * 0x2000, dst, j as i32);
+            }
         }
-        ocdsp_moe_select(0);
         syncht();
-        dma_issue(desc, ACC0, 16384, output);
+        dma_issue(desc, ACC, span, output);
         dma_wait();
         syncht();
         (8, 0)
@@ -390,20 +465,23 @@ pub(super) unsafe fn dense(m: *const u32, has_prev: bool) -> u32 {
         let get = |i| read_volatile(m.add(i));
         let rows = get(1);
         let flags = get(3);
-        let n2 = flags & 32 != 0;
-        let base_flags = flags & !32u32;
-        let q6 = base_flags & 1;
-        let probe = (base_flags >> 1) & 3;
-        let packed = (base_flags >> 3) & 1;
+        let ncode = (flags >> 5) & 3;
+        let nrows = ncode + 1;
+        let base_flags = flags & 31;
+        let q40 = base_flags == 17;
+        let q6 = if q40 { 0 } else { base_flags & 1 };
+        let probe = if q40 { 0 } else { (base_flags >> 1) & 3 };
+        let packed = if q40 { 0 } else { (base_flags >> 3) & 1 };
         let index = base_flags == 16;
         let (lo, hi, x, y) = (get(8), get(9), get(11), get(14));
         let cols = get(2);
-        let nrows = if n2 { 2u32 } else { 1u32 };
         let x_len = cols * 4 * nrows;
         let y_len = rows * 4 * nrows;
-        if base_flags > 16 || (index && (cols != 2048 || rows != 128))
-            || (n2 && probe != 0)
-            || !(32..=16384).contains(&rows) || rows % 32 != 0 || packed > q6
+        if flags > 127 || nrows > 4 || nrows == 0 || (!q40 && base_flags > 16)
+            || (index && (cols != 2048 || rows != 128 || nrows != 1))
+            || (q40 && (nrows != 1 || cols != 2048 || rows % 512 != 0))
+            || (nrows > 2 && probe != 0) || packed > q6
+            || !(32..=16384).contains(&rows) || rows % 32 != 0
             || !(256..=8192).contains(&cols) || cols % 256 != 0
             || hi > 15 || (lo | x | y) & 127 != 0
             || get(12) != u32::MAX || get(13) != x_len || get(15) != u32::MAX
@@ -412,7 +490,7 @@ pub(super) unsafe fn dense(m: *const u32, has_prev: bool) -> u32 {
             return 0xdead_0001;
         }
         let blocks = cols/256;
-        let stride = blocks * 4 * (if index { 512 } else if q6 == 0 { 37 } else if packed == 1 { 53 } else { 69 });
+        let stride = blocks * 4 * (if index { 512 } else if q40 { 36 } else if q6 == 0 { 37 } else if packed == 1 { 53 } else { 69 });
         if get(10) != stride*rows { return 0xdead_0001; }
         let step = if cols <= 2048 { 512 } else if cols <= 4096 { 256 } else { 128 };
         syncht();
@@ -424,9 +502,7 @@ pub(super) unsafe fn dense(m: *const u32, has_prev: bool) -> u32 {
         dma_tlb_sync();
         let desc = dma_desc(0);
         const X0: u32 = RAW + 0x10000;
-        let x1 = X0 + cols*4;
-        const OUT0: u32 = RAW + 0x20000;
-        let out1 = OUT0 + rows*4;
+        const OUT0: u32 = RAW + 0x30000;
         // Only consecutive dense nodes with unchanged arena input may
         // share the prepared activation. A graph starts with a cold X.
         let reuse = if has_prev && !index {
@@ -434,7 +510,8 @@ pub(super) unsafe fn dense(m: *const u32, has_prev: bool) -> u32 {
             let p = |i| read_volatile(prev.add(i));
             let pf = p(3);
             read_volatile(prev.sub(1)) == 0 && p(0)==12 && p(2)==cols
-                && (pf & 32 != 0) == n2 && (pf & !32u32) < 16 && p(11)==x
+                && ((pf >> 5) & 3) == ncode && (pf & 31) == (flags & 31)
+                && (flags & 31) <= 17 && p(11)==x
                 && (p(14)+p(16)<=x || p(14)>=x+x_len)
         } else { false };
         if !reuse {
@@ -443,11 +520,14 @@ pub(super) unsafe fn dense(m: *const u32, has_prev: bool) -> u32 {
         }
         if probe != 3 { dma_issue(desc, va, step.min(rows)*stride, BANK[0]); }
         if !reuse && !index {
-            ocdsp_moe_select(0);
-            ocdsp_dense_prepare(X0, cols);
-            if n2 {
-                ocdsp_moe_select(1);
-                ocdsp_dense_prepare(x1, cols);
+            if q40 {
+                ocdsp_moe_select(0);
+                ocdsp_dense_prepare(X0, 0);
+            } else {
+                for t in 0..nrows {
+                    ocdsp_moe_select(t);
+                    ocdsp_dense_prepare(X0 + t*cols*4, cols);
+                }
             }
         }
         if probe == 3 { syncht(); return 0; }
@@ -464,13 +544,42 @@ pub(super) unsafe fn dense(m: *const u32, has_prev: bool) -> u32 {
             if probe == 1 {
                 read_volatile(BANK[bank] as *const u32);
                 read_volatile((BANK[bank]+count*stride-4) as *const u32);
+            } else if index {
+                ocdsp_moe_select(0);
+                ocdsp_moe_matrix(0, BANK[bank], OUT0+row*4, X0);
+            } else if q40 {
+                let op = (count/32 << 16) | (blocks << 8) | 2u32;
+                ocdsp_moe_select(0);
+                ocdsp_moe_matrix(op as i32, BANK[bank], OUT0+row*4, X0);
             } else {
-                let op = if index { 0 } else { (count/32 << 16) | (blocks << 8) | (base_flags & 9) };
-                if n2 {
-                    ocdsp_moe_matrix_n2(op as i32, BANK[bank], OUT0+row*4, out1+row*4, X0, x1);
-                } else {
-                    ocdsp_moe_select(0);
-                    ocdsp_moe_matrix(op as i32, BANK[bank], OUT0+row*4, X0);
+                let op = (count/32 << 16) | (blocks << 8) | (base_flags & 9);
+                match nrows {
+                    1 => {
+                        ocdsp_moe_select(0);
+                        ocdsp_moe_matrix(op as i32, BANK[bank], OUT0+row*4, X0);
+                    }
+                    2 => {
+                        ocdsp_moe_select(0);
+                        ocdsp_moe_matrix_n2_slots(op as i32, BANK[bank],
+                            OUT0+row*4, OUT0+rows*4+row*4,
+                            X0, X0+cols*4, 0, 1);
+                    }
+                    _ => {
+                        ocdsp_moe_select(0);
+                        ocdsp_moe_matrix_n2_slots(op as i32, BANK[bank],
+                            OUT0+row*4, OUT0+rows*4+row*4,
+                            X0, X0+cols*4, 0, 1);
+                        if nrows == 3 {
+                            ocdsp_moe_select(2);
+                            ocdsp_moe_matrix(op as i32, BANK[bank],
+                                OUT0+2*rows*4+row*4, X0+2*cols*4);
+                        } else {
+                            ocdsp_moe_select(2);
+                            ocdsp_moe_matrix_n2_slots(op as i32, BANK[bank],
+                                OUT0+2*rows*4+row*4, OUT0+3*rows*4+row*4,
+                                X0+2*cols*4, X0+3*cols*4, 2, 3);
+                        }
+                    }
                 }
             }
             if load { dma_wait(); bank ^= 1; }
@@ -486,6 +595,163 @@ pub(super) unsafe fn dense(m: *const u32, has_prev: bool) -> u32 {
 }
 
 
+// Multi-token MoE prefill (N=5..512) with FP16 HMX and global expert dedup.
+// The fw28 command carries flags = shared_q6 | ((nrows - 1) << 1); the layer
+// runs in C (hmx_moe.h) with one weight DMA per unique expert.
+#[inline(never)]
+#[unsafe(link_section = ".npusr_rust")]
+unsafe fn run_prefill(input: u32, output: u32, flags: u32) -> (u32, u32) {
+    unsafe {
+        let q6 = flags & 1;
+        let nrows = (((flags >> 1) & 511) + 1) as u32;
+        if flags > 1023 || nrows < 5 || nrows > 512 {
+            return (0xdead_0001, 0);
+        }
+        let span = nrows * 8192;
+        let arena = 0x8c00_0000..=0x8d00_0000 - span;
+        if !arena.contains(&input) || !arena.contains(&output)
+            || (input | output) & 127 != 0 {
+            return (0xdead_0001, 0);
+        }
+        syncht();
+        ensure_hmx_ssr();
+        invalidate_vtcm_cache();
+        let base = (TELEM_ADDR + 0x800) as *mut u32;
+        let mut slot = 0u32;
+        let mut va = [0u32; 4];
+        for (i, len) in [144*M, 144*M, 148*M, 8*M].into_iter().enumerate() {
+            let lo = read_volatile(base.add(2*i));
+            let hi = read_volatile(base.add(2*i+1));
+            if hi > 15 || lo & 127 != 0 { return (0xdead_0001, 0); }
+            va[i] = map_buf(lo, hi, len, CACHE_L1_L2_WB, &mut slot);
+            if va[i] == 0 { return (0xdead_0001, 0); }
+        }
+        let limit = read_volatile(base.add(8));
+        isync();
+        dma_tlb_sync();
+        let rc = ocdsp_moe_hmx_prefill(va[0], va[1], va[2], va[3],
+                                        input, output, nrows, q6, limit);
+        syncht();
+        if rc != 0 { (0xdead_0001, 0) } else { (8, 0) }
+    }
+}
+
+// HMX 32x32 prefill for packed 37-vector Q4_K / 53-vector Q6_K weights.
+// Input X is quantized in ocdsp_hmx_prepare; adjacent nodes with identical X
+// reuse the VTCM activation croutons.
+#[inline(never)]
+#[unsafe(link_section = ".npusr_rust")]
+pub(super) unsafe fn dense_hmx(m: *const u32, has_prev: bool) -> u32 {
+    unsafe {
+        let get = |i| read_volatile(m.add(i));
+        let rows = get(1);
+        let cols = get(2);
+        let flags = get(3);
+        let base = flags & 31;
+        let nrows = ((flags >> 5) & 255) + 1;
+        let fmt = if base == 9 { 9u32 } else if base == 0 { 0u32 } else { return 0xdead_0001; };
+        let vecs = if fmt == 9 { 53u32 } else { 37u32 };
+        let (lo, hi, x, y) = (get(8), get(9), get(11), get(14));
+        let w_len = rows * (cols / 256) * vecs * 4;
+        let x_len = cols * 4 * nrows;
+        let y_len = rows * 4 * nrows;
+        if flags > 8191 || flags != (base | ((nrows - 1) << 5)) || nrows > 256
+            || !(32..=16384).contains(&rows) || rows % 32 != 0
+            || !(256..=8192).contains(&cols) || cols % 256 != 0
+            || hi > 15 || (lo | x | y) & 127 != 0
+            || get(10) != w_len || get(12) != u32::MAX || get(13) != x_len
+            || get(15) != u32::MAX || get(16) != y_len
+            || get(17) != 0 || get(18) != 0 || get(19) != 0
+            || get(20) != 0 || get(21) != 0 || get(22) != 0
+            || !(0x8c00_0000..=0x8d00_0000 - x_len).contains(&x)
+            || !(0x8c00_0000..=0x8d00_0000 - y_len).contains(&y) {
+            return 0xdead_0001;
+        }
+        syncht();
+        ensure_hmx_ssr();
+        invalidate_vtcm_cache();
+        let va = map_buf(lo, hi, w_len, CACHE_L1_L2_WB, &mut 0);
+        if va == 0 { return 0xdead_0001; }
+        isync();
+        dma_tlb_sync();
+        let reuse = if has_prev {
+            let prev = m.sub(28);
+            let p = |i| read_volatile(prev.add(i));
+            read_volatile(prev.sub(1)) == 0 && p(0) == 14 && p(1) == rows
+                && p(2) == cols && p(3) == flags && p(11) == x
+                && (p(14) + p(16) <= x || p(14) >= x + x_len)
+        } else { false };
+        if !reuse {
+            if ocdsp_hmx_activate(x as *const f32, nrows, cols) != 0 {
+                return 0xdead_0001;
+            }
+        }
+        let err = ocdsp_hmx_dense(va as *const u8, rows, cols, fmt, nrows, y);
+        syncht();
+        if err != 0 { 0xdead_0001 } else { 0 }
+    }
+}
+
+#[inline(never)]
+#[unsafe(link_section = ".npusr_rust")]
+pub(super) unsafe fn hc_hmx(m: *const u32) -> u32 {
+    unsafe {
+        let get = |i| read_volatile(m.add(i));
+        let n = get(1);
+        let rank = get(2);
+        let flags = get(3);
+        let unary = get(4);
+        let scale_bits = get(6);
+        let bias_bits = get(7);
+        let (di_lo, di_hi, di_len) = (get(8), get(9), get(10));
+        let (up_lo, up_hi, up_len) = (get(11), get(12), get(13));
+        let (x, x_len) = (get(14), get(16));
+        let (y_up, y_up_len) = (get(17), get(19));
+        let (y_inj, y_inj_len) = (get(20), get(22));
+        let base = flags & 7;
+        let di_fmt53 = if base & 1 != 0 { 1u32 } else { 0u32 };
+        let up_fmt53 = if base & 2 != 0 { 1u32 } else { 0u32 };
+        let super_mode = base & 4 != 0;
+        let nrows = ((flags >> 3) & 255) + 1;
+        let di_vec = if di_fmt53 != 0 { 53u32 } else { 37u32 };
+        let up_vec = if up_fmt53 != 0 { 53u32 } else { 37u32 };
+        let di_want = 288u32 * 32 * di_vec * 4;
+        let di_len_want = di_want + if super_mode { 8192 * 4 + 128 } else { 0 };
+        let up_len_want = 8192u32 * up_vec * 4;
+        let y_row = if super_mode { 2048u32 * 4 } else { 8192u32 * 4 };
+        let x_want = nrows * 8192 * 4;
+        let y_want = nrows * y_row;
+        let inj_want = nrows * 16;
+        if n != 8192 || rank != 256 || flags > 2047 || flags != (base | ((nrows - 1) << 3)) || nrows > 256
+            || !(unary == 7 || unary == 10)
+            || di_len != di_len_want || up_len != up_len_want
+            || x_len != x_want || y_up_len != y_want || y_inj_len != inj_want
+            || di_hi > 15 || up_hi > 15
+            || (di_lo | up_lo | x | y_up | y_inj) & 127 != 0
+            || !(0x8c00_0000..=0x8d00_0000 - x_want).contains(&x)
+            || !(0x8c00_0000..=0x8d00_0000 - y_want).contains(&y_up)
+            || !(0x8c00_0000..=0x8d00_0000 - inj_want).contains(&y_inj)
+            || get(23) != 0 || get(24) != 0 || get(25) != 0 {
+            return 0xdead_0001;
+        }
+        syncht();
+        ensure_hmx_ssr();
+        invalidate_vtcm_cache();
+        let mut slot = 0u32;
+        let va_di = map_buf(di_lo, di_hi, di_len, CACHE_L1_L2_WB, &mut slot);
+        let va_up = map_buf(up_lo, up_hi, up_len, CACHE_L1_L2_WB, &mut slot);
+        if va_di == 0 || va_up == 0 { return 0xdead_0001; }
+        isync();
+        dma_tlb_sync();
+        let err = ocdsp_hmx_hc(
+            va_di as *const u8, va_up as *const u8, nrows,
+            di_fmt53, up_fmt53, if super_mode { 1 } else { 0 },
+            unary, scale_bits, bias_bits, x, y_up, y_inj);
+        syncht();
+        if err != 0 { 0xdead_0001 } else { 0 }
+    }
+}
+
 // Fused hyper-connection block: down+inject projection (8192 -> 256/4), the
 // low-rank SCALE+UNARY activation, and up projection (256 -> 8192) stay in
 // VTCM. One command replaces two dense commands and the CPU round trip.
@@ -500,7 +766,7 @@ pub(super) unsafe fn hc_fused(m: *const u32) -> u32 {
         let n = get(1);
         let rank = get(2);
         let flags = get(3);
-        if flags & 8 != 0 { return hc_fused_n2(m); }
+        if ((flags >> 3) & 3) != 0 { return hc_fused_multi(m); }
         let unary = get(4);
         let scale_bits = get(6);
         let bias_bits = get(7);
@@ -648,15 +914,18 @@ pub(super) unsafe fn hc_fused(m: *const u32) -> u32 {
     }
 }
 
-// Two-token hyper-connection block sharing down/inject/up weight DMA.
+// Multi-token hyper-connection block sharing down/inject/up weight DMA.
+// Pairs reuse the loaded weights; only the first pair overlaps the loads.
 #[inline(never)]
 #[unsafe(link_section = ".npusr_rust")]
-unsafe fn hc_fused_n2(m: *const u32) -> u32 {
+unsafe fn hc_fused_multi(m: *const u32) -> u32 {
     unsafe {
         let get = |i| read_volatile(m.add(i));
         let n = get(1);
         let rank = get(2);
         let flags = get(3);
+        let nrows = (flags >> 3) & 3;
+        let nrows = nrows + 1;
         let unary = get(4);
         let scale_bits = get(6);
         let bias_bits = get(7);
@@ -674,9 +943,9 @@ unsafe fn hc_fused_n2(m: *const u32) -> u32 {
         let normw_len = 8192u32 * 4;
         let di_want_total = di_want + if super_mode { normw_len + 128 } else { 0 };
         let y_row = if super_mode { 2048u32 * 4 } else { 8192u32 * 4 };
-        let y_want = 2 * y_row;
-        let x_len_want = 2 * 8192 * 4;
-        if n != 8192 || rank != 256 || flags > 15
+        let y_want = nrows * y_row;
+        let x_len_want = nrows * 8192 * 4;
+        if n != 8192 || rank != 256 || flags > 31 || nrows < 2 || nrows > 4
             || !(unary == 7 || unary == 10)
             || di_len != di_want_total || up_len != up_want
             || x_len != x_len_want
@@ -727,8 +996,6 @@ unsafe fn hc_fused_n2(m: *const u32) -> u32 {
         let up_half = up_len / 2;
         let mut eps_bits = 0u32;
         let mut mix_scale_bits = 0u32;
-        let mut chain = core::mem::MaybeUninit::<[UdmaDesc0; 2]>::uninit();
-        let ptr = chain.as_mut_ptr() as *mut UdmaDesc0;
         if super_mode {
             let h = (va_di + di_want + normw_len) as *const u32;
             eps_bits = read_volatile(h);
@@ -738,84 +1005,165 @@ unsafe fn hc_fused_n2(m: *const u32) -> u32 {
                 || read_volatile(h.add(4)) != 4 {
                 return 0xdead_0001;
             }
-            issue_pair(ptr, [x, x + 8192 * 4], [X0, X1], [8192 * 4, 8192 * 4]);
-            dma_wait();
-            dma_issue(desc, va_di + di_want, normw_len, NORMW);
-            dma_wait();
-        } else {
-            issue_pair(ptr, [x, x + 8192 * 4], [X0, X1], [8192 * 4, 8192 * 4]);
-            dma_wait();
         }
-        mark!(1);
-        if super_mode {
-            ocdsp_hc_rmsnorm(X0 as *mut f32, NORMW as *const f32, 8192, eps_bits);
-            ocdsp_hc_rmsnorm(X1 as *mut f32, NORMW as *const f32, 8192, eps_bits);
-            mark!(11);
-        }
-        dma_issue(desc, va_di, di_chunk, HC_DI);
-        ocdsp_moe_select(0);
-        ocdsp_dense_prepare(X0, 8192);
-        ocdsp_moe_select(1);
-        ocdsp_dense_prepare(X1, 8192);
-        mark!(2);
-        dma_wait();
-        mark!(3);
-        dma_issue(desc, va_di + di_chunk, di_want - di_chunk, HC_DI + di_chunk);
         let fmt_di = if base_flags & 1 != 0 { 9 } else { 0 };
         let op_di0 = (4u32 << 16) | (32u32 << 8) | fmt_di;
-        ocdsp_moe_matrix_n2(op_di0 as i32, HC_DI, DI0, DI1, X0, X1);
-        mark!(4);
-        dma_wait();
-        mark!(3);
-        dma_issue(desc, va_up, up_half, HC_UP);
-        ocdsp_moe_matrix_hc1_n2(fmt_di as i32, 32, HC_DI + di_chunk,
-                                DI0 + 4 * 128, DI1 + 4 * 128, PART, PART1);
-        syncht();
-        mark!(4);
-        ocdsp_hc_activate(DI0, RANK0, 256, scale_bits, bias_bits, unary);
-        ocdsp_hc_activate(DI1, RANK1, 256, scale_bits, bias_bits, unary);
-        syncht();
-        ocdsp_moe_select(0);
-        ocdsp_dense_prepare(RANK0, 256);
-        ocdsp_moe_select(1);
-        ocdsp_dense_prepare(RANK1, 256);
-        mark!(5);
-        dma_wait();
-        mark!(6);
-        dma_issue(desc, va_up + up_half, up_len - up_half, HC_UP + up_half);
         let fmt_up = if base_flags & 2 != 0 { 9 } else { 0 };
         let op_up = (128u32 << 16) | (1u32 << 8) | fmt_up;
-        ocdsp_moe_matrix_n2(op_up as i32, HC_UP, UP0, UP1, RANK0, RANK1);
-        mark!(7);
-        dma_wait();
-        mark!(6);
-        ocdsp_moe_matrix_n2(op_up as i32, HC_UP + up_half,
-                            UP0 + 128 * 128, UP1 + 128 * 128, RANK0, RANK1);
-        syncht();
-        mark!(7);
-        if super_mode {
-            ocdsp_hc_mix(UP0 as *const f32, X0 as *const f32, UP0 as *mut f32, 2048, 4, mix_scale_bits);
-            ocdsp_hc_mix(UP1 as *const f32, X1 as *const f32, UP1 as *mut f32, 2048, 4, mix_scale_bits);
-            syncht();
-            mark!(12);
-            issue_pair(ptr, [UP0, UP1], [y_up, y_up + 2048 * 4], [2048 * 4; 2]);
-            dma_wait();
-        } else {
-            dma_issue(desc, UP0, 2 * 8192 * 4, y_up);
-            dma_wait();
+        let mut chain = core::mem::MaybeUninit::<[UdmaDesc0; 2]>::uninit();
+        let ptr = chain.as_mut_ptr() as *mut UdmaDesc0;
+        let npairs = (nrows as usize + 1) / 2;
+        for pair in 0..npairs {
+            let t0 = (pair * 2) as u32;
+            let two = t0 + 1 < nrows;
+            if pair == 0 {
+                issue_pair(ptr, [x, x + 8192 * 4], [X0, X1], [8192 * 4, 8192 * 4]);
+                dma_wait();
+                if super_mode {
+                    dma_issue(desc, va_di + di_want, normw_len, NORMW);
+                    dma_wait();
+                }
+            } else if two {
+                issue_pair(ptr, [x + t0 * 8192 * 4, x + (t0 + 1) * 8192 * 4],
+                           [X0, X1], [8192 * 4, 8192 * 4]);
+                dma_wait();
+            } else {
+                dma_issue(desc, x + t0 * 8192 * 4, 8192 * 4, X0);
+                dma_wait();
+            }
+            mark!(1);
+            if super_mode {
+                ocdsp_hc_rmsnorm(X0 as *mut f32, NORMW as *const f32, 8192, eps_bits);
+                if two { ocdsp_hc_rmsnorm(X1 as *mut f32, NORMW as *const f32, 8192, eps_bits); }
+                mark!(11);
+            }
+            if pair == 0 {
+                dma_issue(desc, va_di, di_chunk, HC_DI);
+                ocdsp_moe_select(0);
+                ocdsp_dense_prepare(X0, 8192);
+                ocdsp_moe_select(1);
+                ocdsp_dense_prepare(X1, 8192);
+                mark!(2);
+                dma_wait();
+                mark!(3);
+                dma_issue(desc, va_di + di_chunk, di_want - di_chunk, HC_DI + di_chunk);
+                ocdsp_moe_matrix_n2(op_di0 as i32, HC_DI, DI0, DI1, X0, X1);
+                mark!(4);
+                dma_wait();
+                mark!(3);
+                dma_issue(desc, va_up, up_half, HC_UP);
+                ocdsp_moe_matrix_hc1_n2(fmt_di as i32, 32, HC_DI + di_chunk,
+                                        DI0 + 4 * 128, DI1 + 4 * 128, PART, PART1);
+                syncht();
+                mark!(4);
+                ocdsp_hc_activate(DI0, RANK0, 256, scale_bits, bias_bits, unary);
+                ocdsp_hc_activate(DI1, RANK1, 256, scale_bits, bias_bits, unary);
+                syncht();
+                ocdsp_moe_select(0);
+                ocdsp_dense_prepare(RANK0, 256);
+                ocdsp_moe_select(1);
+                ocdsp_dense_prepare(RANK1, 256);
+                mark!(5);
+                dma_wait();
+                mark!(6);
+                dma_issue(desc, va_up + up_half, up_len - up_half, HC_UP + up_half);
+                ocdsp_moe_matrix_n2(op_up as i32, HC_UP, UP0, UP1, RANK0, RANK1);
+                mark!(7);
+                dma_wait();
+                mark!(6);
+                ocdsp_moe_matrix_n2(op_up as i32, HC_UP + up_half,
+                                    UP0 + 128 * 128, UP1 + 128 * 128, RANK0, RANK1);
+                syncht();
+                mark!(7);
+                if super_mode {
+                    ocdsp_hc_mix(UP0 as *const f32, X0 as *const f32, UP0 as *mut f32, 2048, 4, mix_scale_bits);
+                    ocdsp_hc_mix(UP1 as *const f32, X1 as *const f32, UP1 as *mut f32, 2048, 4, mix_scale_bits);
+                    syncht();
+                    mark!(12);
+                    issue_pair(ptr, [UP0, UP1], [y_up, y_up + y_row], [y_row; 2]);
+                } else {
+                    dma_issue(desc, UP0, 2 * 8192 * 4, y_up);
+                }
+                dma_wait();
+                let out = INJOUT as *mut u32;
+                let i0 = (DI0 + 256 * 4) as *const u32;
+                let i1 = (DI1 + 256 * 4) as *const u32;
+                for j in 0..4 {
+                    write_volatile(out.add(j), read_volatile(i0.add(j)));
+                    write_volatile(out.add(4+j), read_volatile(i1.add(j)));
+                }
+            } else if two {
+                ocdsp_moe_select(0);
+                ocdsp_dense_prepare(X0, 8192);
+                ocdsp_moe_select(1);
+                ocdsp_dense_prepare(X1, 8192);
+                ocdsp_moe_matrix_n2(op_di0 as i32, HC_DI, DI0, DI1, X0, X1);
+                ocdsp_moe_matrix_hc1_n2(fmt_di as i32, 32, HC_DI + di_chunk,
+                                        DI0 + 4 * 128, DI1 + 4 * 128, PART, PART1);
+                syncht();
+                ocdsp_hc_activate(DI0, RANK0, 256, scale_bits, bias_bits, unary);
+                ocdsp_hc_activate(DI1, RANK1, 256, scale_bits, bias_bits, unary);
+                syncht();
+                ocdsp_moe_select(0);
+                ocdsp_dense_prepare(RANK0, 256);
+                ocdsp_moe_select(1);
+                ocdsp_dense_prepare(RANK1, 256);
+                ocdsp_moe_matrix_n2(op_up as i32, HC_UP, UP0, UP1, RANK0, RANK1);
+                ocdsp_moe_matrix_n2(op_up as i32, HC_UP + up_half,
+                                    UP0 + 128 * 128, UP1 + 128 * 128, RANK0, RANK1);
+                syncht();
+                let y_pair = y_up + t0 * y_row;
+                if super_mode {
+                    ocdsp_hc_mix(UP0 as *const f32, X0 as *const f32, UP0 as *mut f32, 2048, 4, mix_scale_bits);
+                    ocdsp_hc_mix(UP1 as *const f32, X1 as *const f32, UP1 as *mut f32, 2048, 4, mix_scale_bits);
+                    syncht();
+                    mark!(12);
+                    issue_pair(ptr, [UP0, UP1], [y_pair, y_pair + y_row], [y_row; 2]);
+                } else {
+                    dma_issue(desc, UP0, 2 * 8192 * 4, y_pair);
+                }
+                dma_wait();
+                let out = INJOUT as *mut u32;
+                let i0 = (DI0 + 256 * 4) as *const u32;
+                let i1 = (DI1 + 256 * 4) as *const u32;
+                let o = 4 * t0 as usize;
+                for j in 0..4 {
+                    write_volatile(out.add(o+j), read_volatile(i0.add(j)));
+                    write_volatile(out.add(o+4+j), read_volatile(i1.add(j)));
+                }
+            } else {
+                ocdsp_moe_select(0);
+                ocdsp_dense_prepare(X0, 8192);
+                ocdsp_moe_matrix(op_di0 as i32, HC_DI, DI0, X0);
+                ocdsp_moe_matrix_hc1(fmt_di as i32, 32, HC_DI + di_chunk,
+                                     DI0 + 4 * 128, X0, PART);
+                syncht();
+                ocdsp_hc_activate(DI0, RANK0, 256, scale_bits, bias_bits, unary);
+                syncht();
+                ocdsp_moe_select(0);
+                ocdsp_dense_prepare(RANK0, 256);
+                ocdsp_moe_matrix(op_up as i32, HC_UP, UP0, RANK0);
+                ocdsp_moe_matrix(op_up as i32, HC_UP + up_half, UP0 + 128 * 128, RANK0);
+                syncht();
+                let y_row0 = y_up + t0 * y_row;
+                if super_mode {
+                    ocdsp_hc_mix(UP0 as *const f32, X0 as *const f32, UP0 as *mut f32, 2048, 4, mix_scale_bits);
+                    syncht();
+                    mark!(12);
+                }
+                dma_issue(desc, UP0, y_row, y_row0);
+                dma_wait();
+                let out = INJOUT as *mut u32;
+                let i0 = (DI0 + 256 * 4) as *const u32;
+                let o = 4 * t0 as usize;
+                for j in 0..4 { write_volatile(out.add(o+j), read_volatile(i0.add(j))); }
+            }
+            mark!(8);
         }
-        mark!(8);
-        let inj0 = (DI0 + 256 * 4) as *const u32;
-        let inj1 = (DI1 + 256 * 4) as *const u32;
         let out = INJOUT as *mut u32;
-        for j in 0..4 {
-            write_volatile(out.add(j), read_volatile(inj0.add(j)));
-            write_volatile(out.add(4+j), read_volatile(inj1.add(j)));
-        }
-        for j in 0..16 {
-            write_volatile(out.add(8+j), ticks[j]);
-        }
-        for j in 24..32 { write_volatile(out.add(j), 0); }
+        let toff = 4 * nrows as usize;
+        for j in 0..16 { write_volatile(out.add(toff+j), ticks[j]); }
+        for j in (toff+16)..32 { write_volatile(out.add(j), 0); }
         syncht();
         dma_issue(desc, INJOUT, 128, y_inj);
         dma_wait();

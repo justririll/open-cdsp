@@ -1070,7 +1070,7 @@ failed:
 
 static bool supports_multi(u32 fw)
 {
-	return fw >= 10 && fw <= 25;
+	return fw >= 10 && fw <= 28;
 }
 
 static int open_cdsp_open(struct inode *inode, struct file *filp)
@@ -1457,46 +1457,50 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 
 		if (readl(mailbox) != 0x43445350)
 			return -ENODEV;
-		if (caps.firmware >= 6 && caps.firmware <= 25)
+		if (caps.firmware >= 6 && caps.firmware <= 28)
 			caps.features = OPEN_CDSP_FEATURE_SHORT_K | OPEN_CDSP_FEATURE_AFFINE |
 					OPEN_CDSP_FEATURE_QUEUE;
-		if (caps.firmware >= 7 && caps.firmware <= 25)
+		if (caps.firmware >= 7 && caps.firmware <= 28)
 			caps.features |= OPEN_CDSP_FEATURE_RENDER;
-		if (caps.firmware >= 8 && caps.firmware <= 25)
+		if (caps.firmware >= 8 && caps.firmware <= 28)
 			caps.features |= OPEN_CDSP_FEATURE_HIDPI;
-		if (caps.firmware >= 9 && caps.firmware <= 25)
+		if (caps.firmware >= 9 && caps.firmware <= 28)
 			caps.features |= OPEN_CDSP_FEATURE_GROUP16;
-		if (caps.firmware >= 11 && caps.firmware <= 25)
+		if (caps.firmware >= 11 && caps.firmware <= 28)
 			caps.features |= OPEN_CDSP_FEATURE_Q8_AFFINE;
-		if (caps.firmware >= 12 && caps.firmware <= 25)
+		if (caps.firmware >= 12 && caps.firmware <= 28)
 			caps.features |= OPEN_CDSP_FEATURE_GROUP16_AFFINE;
-		if (caps.firmware >= 13 && caps.firmware <= 25)
+		if (caps.firmware >= 13 && caps.firmware <= 28)
 			caps.features |= OPEN_CDSP_FEATURE_SHARED_PLANE;
-		if (caps.firmware >= 14 && caps.firmware <= 25)
+		if (caps.firmware >= 14 && caps.firmware <= 28)
 			caps.features |= OPEN_CDSP_FEATURE_HMX_DECODE;
-		if (caps.firmware >= 15 && caps.firmware <= 25)
+		if (caps.firmware >= 15 && caps.firmware <= 28)
 			caps.features |= OPEN_CDSP_FEATURE_PIPELINE;
 		if (supports_multi(caps.firmware))
 			caps.features |= OPEN_CDSP_FEATURE_MULTI;
 		caps.features |= OPEN_CDSP_FEATURE_DMABUF | OPEN_CDSP_FEATURE_NPUSR |
 				 OPEN_CDSP_FEATURE_NN_OPS | OPEN_CDSP_FEATURE_MAILBOX_QUARANTINE;
-		if (caps.firmware >= 4 && caps.firmware <= 25)
+		if (caps.firmware >= 4 && caps.firmware <= 28)
 			caps.formats = caps.firmware >= 16 ? GENMASK(7, 0) :
 				caps.firmware == 15 ? GENMASK(6, 0) :
 				caps.firmware >= 8 ? GENMASK(5, 0) : GENMASK(3, 0);
-		if (caps.firmware >= 18 && caps.firmware <= 25)
+		if (caps.firmware >= 18 && caps.firmware <= 28)
 			caps.features |= OPEN_CDSP_FEATURE_Q40_TILES;
-		if (caps.firmware >= 23 && caps.firmware <= 25)
+		if (caps.firmware >= 23 && caps.firmware <= 28)
 			caps.features |= OPEN_CDSP_FEATURE_DENSE_PROBE | OPEN_CDSP_FEATURE_Q6_PACKED | OPEN_CDSP_FEATURE_DENSE_WIDE | OPEN_CDSP_FEATURE_HC_FUSED;
 		if (caps.firmware >= 24)
 			caps.features |= OPEN_CDSP_FEATURE_FSR_LITE;
-		if (caps.firmware >= 22 && caps.firmware <= 25)
+		if (caps.firmware >= 26)
+			caps.features |= OPEN_CDSP_FEATURE_MULTI_N | OPEN_CDSP_FEATURE_DENSE_Q40;
+		if (caps.firmware >= 27 && caps.firmware <= 28)
+			caps.features |= OPEN_CDSP_FEATURE_PREFILL_HMX;
+		if (caps.firmware >= 22 && caps.firmware <= 28)
 			caps.features |= OPEN_CDSP_FEATURE_DENSE_K;
-		if (caps.firmware >= 21 && caps.firmware <= 25)
+		if (caps.firmware >= 21 && caps.firmware <= 28)
 			caps.features |= OPEN_CDSP_FEATURE_MOE;
-		if (caps.firmware >= 20 && caps.firmware <= 25)
+		if (caps.firmware >= 20 && caps.firmware <= 28)
 			caps.features |= OPEN_CDSP_FEATURE_Q40_SWIGLU;
-		if (caps.firmware >= 17 && caps.firmware <= 25)
+		if (caps.firmware >= 17 && caps.firmware <= 28)
 			caps.features |= OPEN_CDSP_FEATURE_Q40_DIRECT;
 		if (legacy_caps) {
 			caps.features = 0;
@@ -1515,7 +1519,7 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 		u32 used = 0, fw = readl(mailbox + 4);
 		int ret;
 
-		if (readl(mailbox) != 0x43445350 || (fw < 4 || fw > 25))
+		if (readl(mailbox) != 0x43445350 || (fw < 4 || fw > 28))
 			return -ENODEV;
 		if (cmd == OPEN_CDSP_IOC_RENDER) {
 			struct open_cdsp_render draw;
@@ -2249,12 +2253,16 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 		u64 start;
 		int i, ret;
 
-		if ((fw < 21 || fw > 25) || readl(mailbox) != 0x43445350)
+		if ((fw < 21 || fw > 28) || readl(mailbox) != 0x43445350)
 			return -EOPNOTSUPP;
 		if (copy_from_user(&m, (void __user *)arg, sizeof(m)))
 			return -EFAULT;
-		u32 io_bytes = (m.shared_q6 & 2) ? 16384 : 8192;
-		if (m.shared_q6 > 3 || (m.shared_q6 & 2 && fw < 25) || ((m.input | m.output) & 127) ||
+		u32 max_flags = fw >= 28 ? 1023u : fw >= 27 ? 63u : fw >= 26 ? 7u : fw >= 25 ? 3u : 1u;
+		u32 nrows = fw >= 28 ? (((m.shared_q6 >> 1) & 511u) + 1u) :
+			    fw >= 27 ? (((m.shared_q6 >> 1) & 31u) + 1u) :
+				       (((m.shared_q6 >> 1) & 3u) + 1u);
+		u32 io_bytes = 8192u * nrows;
+		if (m.shared_q6 > max_flags || ((m.input | m.output) & 127) ||
 		    m.input > CDSP_ARENA_SIZE - io_bytes || m.output > CDSP_ARENA_SIZE - io_bytes)
 			return -EINVAL;
 		mutex_lock(&ctx->lock);
@@ -2328,7 +2336,7 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 			kfree(g);
 			return -EINVAL;
 		}
-		compact = (fw >= 19 && fw <= 25) && q40_contiguous_graph(g);
+		compact = (fw >= 19 && fw <= 28) && q40_contiguous_graph(g);
 		mutex_lock(&ctx->lock);
 		ret = begin_job(ctx, fw, NULL);
 		if (!ret) {
@@ -2343,22 +2351,24 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 					bool direct = op->op == OPEN_CDSP_NN_Q40_DIRECT;
 					bool dense = op->op == OPEN_CDSP_NN_DENSE_K;
 					bool hc = op->op == OPEN_CDSP_NN_HC_FUSED;
+					bool dense_hmx = op->op == OPEN_CDSP_NN_DENSE_HMX;
+					bool hc_hmx = op->op == OPEN_CDSP_NN_HC_HMX;
 
 					if (hc) {
 						u32 di_vec = (op->aux0 & 1) ? 53 : 37;
 						u32 up_vec = (op->aux0 & 2) ? 53 : 37;
 						bool super = op->aux0 & 4;
-						bool n2 = op->aux0 & 8;
-						u32 nrows = n2 ? 2 : 1;
+						u32 nrows = ((op->aux0 >> 3) & 3u) + 1u;
+						u32 aux_max = fw >= 26 ? 31u : fw >= 25 ? 15u : 7u;
 						u32 x_len = nrows * 8192u * 4u;
 						u32 y_small = nrows * (super ? 2048u : 8192u) * 4u;
 						u32 y_big = nrows * 8192u * 4u;
 						u32 di_len = 288u * 32u * di_vec * 4u +
 							(super ? 8192u * 4u + 128u : 0u);
 
-						if (!(fw >= 23 && fw <= 25) || op->n != 8192 || op->count != 256 ||
-						    op->aux0 > (fw >= 25 ? 15u : 7u) || op->aux2 ||
-						    (n2 && fw < 25) ||
+						if (!(fw >= 23 && fw <= 28) || op->n != 8192 || op->count != 256 ||
+						    op->aux0 > aux_max || op->aux2 ||
+						    (nrows > 2 && fw < 26) || (nrows > 1 && nrows < 2) ||
 						    (op->aux1 != 7 && op->aux1 != 10) ||
 						    !op->bufs[0].handle || op->bufs[0].offset % 128 ||
 						    op->bufs[0].len != di_len ||
@@ -2381,16 +2391,20 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 					}
 					if (dense) {
 						u32 base = op->aux0 & 31u;
-						bool n2 = op->aux0 & 32u;
-						u32 nrows = n2 ? 2 : 1;
-						u32 vectors = base == 16 ? 512 : base & 8 ? 53 : base & 1 ? 69 : 37;
+						u32 nrows = ((op->aux0 >> 5) & 3u) + 1u;
+						u32 aux_max = fw >= 26 ? 127u : fw >= 25 ? 48u : 16u;
+						u32 vectors = base == 16 ? 512 : base == 17 ? 36 :
+							base & 8 ? 53 : base & 1 ? 69 : 37;
 
-						if ((fw < 22 || fw > 25) ||
+						if ((fw < 22 || fw > 28) ||
 						    (fw == 22 && (op->count != 2048 || op->n % 512 || op->aux0 > 1)) ||
-						    (n2 && fw < 25) ||
-						    op->aux0 > (fw >= 25 ? 48u : 16u) ||
-						    base > 16 || (base & 9) == 8 ||
-						    (base == 16 && (op->n != 128 || op->count != 2048)) ||
+						    (nrows > 2 && fw < 26) ||
+						    op->aux0 > aux_max ||
+						    !(base <= 16 || (base == 17 && fw >= 26)) ||
+						    (base & 9) == 8 ||
+						    (base == 17 && (nrows != 1 || op->n % 512 ||
+						                    op->count != 2048)) ||
+						    (base == 16 && (op->n != 128 || op->count != 2048 || nrows != 1)) ||
 						    !op->count || op->count > 8192 || op->count % 256 ||
 						    op->n > 16384 || op->n % 32 ||
 						    !op->bufs[0].handle || op->bufs[0].offset % 128 ||
@@ -2402,7 +2416,57 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 							break;
 						}
 					}
-					if (direct && ((fw < 17 || fw > 25) || op->aux0 > (fw >= 20 && compact ? 2 : (fw >= 18)) ||
+					if (dense_hmx) {
+						u32 base = op->aux0 & 31u;
+						u32 nrows = ((op->aux0 >> 5) & 255u) + 1u;
+						u32 vectors = base == 9 ? 53 : 37;
+
+						if ((fw < 27 || fw > 28) || (base != 0 && base != 9) ||
+						    op->aux0 > 8191u ||
+						    op->aux0 != (base | ((nrows - 1u) << 5)) ||
+						    op->n < 32 || op->n > 16384 || op->n % 32 ||
+						    op->count < 256 || op->count > 8192 || op->count % 256 ||
+						    !op->bufs[0].handle || op->bufs[0].offset % 128 ||
+						    op->bufs[0].len != op->n * (op->count / 256) * vectors * 4 ||
+						    op->bufs[1].handle || op->bufs[1].len != op->count * 4 * nrows ||
+						    op->bufs[2].handle || op->bufs[2].len != op->n * 4 * nrows ||
+						    (op->bufs[1].offset | op->bufs[2].offset) % 128 ||
+						    op->bufs[3].len || op->bufs[4].len || op->bufs[5].len) {
+							ret = -EINVAL;
+							break;
+						}
+					}
+					if (hc_hmx) {
+						u32 base = op->aux0 & 7u;
+						u32 di_vec = (op->aux0 & 1) ? 53 : 37;
+						u32 up_vec = (op->aux0 & 2) ? 53 : 37;
+						bool super = op->aux0 & 4;
+						u32 nrows = ((op->aux0 >> 3) & 255u) + 1u;
+						u32 x_len = nrows * 8192u * 4u;
+						u32 y_len = nrows * (super ? 2048u : 8192u) * 4u;
+						u32 di_len = 288u * 32u * di_vec * 4u +
+							(super ? 8192u * 4u + 128u : 0u);
+
+						if ((fw < 27 || fw > 28) || op->n != 8192 || op->count != 256 ||
+						    op->aux0 > 2047u ||
+						    op->aux0 != (base | ((nrows - 1u) << 3)) || op->aux2 ||
+						    (op->aux1 != 7 && op->aux1 != 10) ||
+						    !op->bufs[0].handle || op->bufs[0].offset % 128 ||
+						    op->bufs[0].len != di_len ||
+						    !op->bufs[1].handle || op->bufs[1].offset % 128 ||
+						    op->bufs[1].len != 8192u * up_vec * 4u ||
+						    op->bufs[2].handle || op->bufs[2].len != x_len ||
+						    op->bufs[3].handle || op->bufs[3].len != y_len ||
+						    op->bufs[4].handle || op->bufs[4].len != nrows * 16u ||
+						    (op->bufs[2].offset | op->bufs[3].offset |
+						     op->bufs[4].offset) % 128 ||
+						    op->bufs[5].handle || op->bufs[5].len ||
+						    op->bufs[5].offset) {
+							ret = -EINVAL;
+							break;
+						}
+					}
+					if (direct && ((fw < 17 || fw > 28) || op->aux0 > (fw >= 20 && compact ? 2 : (fw >= 18)) ||
 						       op->n != 512 || op->count != 2048 ||
 								   !op->bufs[0].handle || op->bufs[0].len != 589824 ||
 								   op->bufs[1].handle || op->bufs[1].len != 2304 ||
@@ -2410,7 +2474,7 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 						ret = -EINVAL;
 						break;
 					}
-					if (op->op > OPEN_CDSP_NN_HC_FUSED || !op->n) {
+					if (op->op > OPEN_CDSP_NN_HC_HMX || !op->n) {
 						ret = -EINVAL;
 						break;
 					}
@@ -2438,8 +2502,8 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 								lo = (u32)(CDSP_ARENA_PA + op->bufs[j].offset);
 								hi = 0xFFFFFFFFU;
 							} else {
-								struct open_cdsp_buf *b = ((direct || dense) && !j) ||
-									(hc && j < 2) ?
+								struct open_cdsp_buf *b = ((direct || dense || dense_hmx) && !j) ||
+									((hc || hc_hmx) && j < 2) ?
 									idr_find(&ctx->bufs, op->bufs[j].handle) :
 									regular_buffer(ctx, op->bufs[j].handle);
 								u64 pa;
@@ -2467,9 +2531,9 @@ static long open_cdsp_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 					}
 					if (ret)
 						break;
-					if (direct || dense)
+					if (direct || dense || dense_hmx)
 						total_bytes += op->bufs[0].len;
-					if (hc)
+					if (hc || hc_hmx)
 						total_bytes += op->bufs[0].len + op->bufs[1].len;
 				} else if (gn->kind == OPEN_CDSP_GRAPH_NODE_Q4I8) {
 					struct open_cdsp_matmul *r = &gn->u.mm;

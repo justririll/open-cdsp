@@ -12,10 +12,24 @@ use crate::TELEM_ADDR;
 
 type WorkerFn = extern "C" fn(*mut u8);
 
-static WORKER_FN: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
-static WORKER_ARG: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
-static WORKER_GO: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
-static WORKER_DONE: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+/* Worker dispatch lives at the top of uncached VTCM (4 KB reserved above
+ * all legacy/HMX buffers) so wakeup is low-latency and arguments never sit
+ * in a stale private L1 line.  Layout per slot:
+ * [0]=fn, [1]=arg, [2]=go, [3]=done. */
+pub(crate) const WORKER_CTL_BASE: u32 = 0x317FF000;
+#[inline(always)]
+unsafe fn worker_atomic(slot: usize, field: usize) -> &'static AtomicU32 {
+    unsafe { &*((WORKER_CTL_BASE as usize + (slot * 4 + field) * 4) as *const AtomicU32) }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn ocdsp_worker_ctl_init() {
+    for i in 0..12usize {
+        unsafe {
+            write_volatile((WORKER_CTL_BASE as usize + i * 4) as *mut u32, 0);
+        }
+    }
+    unsafe { asm!("syncht", options(nostack, preserves_flags)) };
+}
 
 #[repr(C)]
 struct OcdspNpusrCall {
@@ -111,10 +125,12 @@ pub extern "C" fn ocdsp_spawn_worker(slot: i32, f: WorkerFn, arg: *mut u8) -> i3
         return -1;
     }
     let idx = slot as usize;
-    WORKER_DONE[idx].store(0, Ordering::Relaxed);
-    WORKER_FN[idx].store(f as usize as u32, Ordering::Relaxed);
-    WORKER_ARG[idx].store(arg as usize as u32, Ordering::Relaxed);
-    WORKER_GO[idx].store(1, Ordering::Release);
+    unsafe {
+        worker_atomic(idx, 3).store(0, Ordering::Relaxed);
+        worker_atomic(idx, 0).store(f as usize as u32, Ordering::Relaxed);
+        worker_atomic(idx, 1).store(arg as usize as u32, Ordering::Relaxed);
+        worker_atomic(idx, 2).store(1, Ordering::Release);
+    }
     0
 }
 
@@ -124,8 +140,10 @@ pub extern "C" fn ocdsp_join_worker(slot: i32) {
         return;
     }
     let idx = slot as usize;
-    while WORKER_DONE[idx].load(Ordering::Acquire) == 0 {
-        unsafe { asm!("pause(#8)", options(nomem, nostack, preserves_flags)) };
+    unsafe {
+        while worker_atomic(idx, 3).load(Ordering::Acquire) == 0 {
+            asm!("pause(#8)", options(nomem, nostack, preserves_flags));
+        }
     }
 }
 
@@ -133,18 +151,21 @@ pub extern "C" fn ocdsp_join_worker(slot: i32) {
 #[inline(always)]
 pub(crate) unsafe fn poll_worker(htid: u32) -> bool {
     let idx = (htid - 1) as usize;
-    if idx < 3 && WORKER_GO[idx].load(Ordering::Acquire) != 0 {
-        let f_addr = WORKER_FN[idx].load(Ordering::Relaxed);
-        let arg = WORKER_ARG[idx].load(Ordering::Relaxed) as *mut u8;
-        WORKER_GO[idx].store(0, Ordering::Relaxed);
-        if f_addr != 0 {
-            unsafe { isync() };
-            let f: WorkerFn = unsafe { core::mem::transmute(f_addr as usize) };
-            f(arg);
-            unsafe { syncht() };
+    if idx < 3 {
+        let go = unsafe { worker_atomic(idx, 2).load(Ordering::Acquire) };
+        if go != 0 {
+            let f_addr = unsafe { worker_atomic(idx, 0).load(Ordering::Relaxed) };
+            let arg = unsafe { worker_atomic(idx, 1).load(Ordering::Relaxed) } as *mut u8;
+            unsafe { worker_atomic(idx, 2).store(0, Ordering::Relaxed) };
+            if f_addr != 0 {
+                unsafe { isync() };
+                let f: WorkerFn = unsafe { core::mem::transmute(f_addr as usize) };
+                f(arg);
+                unsafe { syncht() };
+            }
+            unsafe { worker_atomic(idx, 3).store(1, Ordering::Release) };
+            return true;
         }
-        WORKER_DONE[idx].store(1, Ordering::Release);
-        return true;
     }
     false
 }
@@ -689,6 +710,10 @@ pub(crate) unsafe fn run_nn_graph_cmd(count: u32) -> (u32, u32) {
                     (moe::dense(node.add(1), i != 0), 12)
                 } else if node_op == 13 {
                     (moe::hc_fused(node.add(1)), 13)
+                } else if node_op == 14 {
+                    (moe::dense_hmx(node.add(1), i != 0), 14)
+                } else if node_op == 15 {
+                    (moe::hc_hmx(node.add(1)), 15)
                 } else if node_op == 11 {
                     let (err, done) = run_q40(node.add(1), count - i);
                     i += done;

@@ -217,10 +217,12 @@ struct open_cdsp_moe {
     __u32 weights[4];
     __u32 input, output, shared_q6, limit;
     __u32 cycles, experts[8];
-    __u32 uniq; /* unique routed experts for N=2 (out) */
+    __u32 uniq; /* unique routed experts for N>1 (out); shared_q6 bits 9:1 = nrows-1 */
 };
-/* Graph only. 512-row tiles with 2048 columns. aux0=0 Q4_K, 1 Q6_K.
- * Buffers: tiled weights (read only), F32 input, F32 output. */
+/* Graph only. 512-row tiles with 2048 columns. aux0 bits 4:0 = format:
+ * 0 Q4_K, 1 Q6_K, 8 packed Q6_K, 9 packed Q6_K 53-vector, 16 BF16 router,
+ * 17 packed Q4_0 (2048 columns, 512-row blocks). aux0 bits 6:5 = nrows-1 (1..4).
+ * Buffers: tiled weights (read only), F32 input (K*nrows), F32 output (M*nrows). */
 #define OPEN_CDSP_NN_DENSE_K 12
 /* aux0 bits 2:1 select DMA, repeated hot tile, or setup probes.
  * Only mode zero produces a projection. Probe output is undefined. */
@@ -232,17 +234,29 @@ struct open_cdsp_moe {
  * the super-fused RMSNorm + multi-add path. In super mode bufs[0] appends
  * norm_w (8192 f32) and a 128-byte parameter header (eps, mix scale, nadd,
  * unary, norm groups); bufs[3] receives the 2048-float mixed result.
- * aux1 is the activation: 7=SIGMOID, 10=SILU. fparam0/fparam1 are the
- * SCALE factor and bias as IEEE-754 bits. bufs: [packed down(256)+inject(4)
+ * aux0 bits 4:3 = nrows-1 (1..4). aux1 is the activation: 7=SIGMOID, 10=SILU.
+ * fparam0/fparam1 are the SCALE factor and bias as IEEE-754 bits.
+ * bufs: [packed down(256)+inject(4)
  * padded to 288 rows], [packed up 8192 rows], [arena X 8192 f32], [arena up
  * output 8192 f32], [arena inject output 32 f32]. */
 #define OPEN_CDSP_NN_HC_FUSED 13
+/* Firmware 27/28: HMX 32x32 prefill projections over the same packed 37-vector
+ * Q4_K / 53-vector Q6_K weights as DENSE_K/HC_FUSED. DENSE_HMX aux0 bits 4:0
+ * are the base format (0 or 9) and bits 9:5 are nrows-1 (1..32); buffers are
+ * [packed weights, F32 X, F32 Y]. HC_HMX uses aux0 bits 2:0 as HC_FUSED and
+ * bits 7:3 as nrows-1 (1..32); bufs[4] inject output is nrows*16 bytes. */
+#define OPEN_CDSP_NN_DENSE_HMX 14
+#define OPEN_CDSP_NN_HC_HMX 15
+#define OPEN_CDSP_FEATURE_PREFILL_HMX (1U << 28)
 #define OPEN_CDSP_FEATURE_HC_FUSED (1U << 24)
 #define OPEN_CDSP_FEATURE_DENSE_WIDE (1U << 23)
 #define OPEN_CDSP_FEATURE_Q6_PACKED (1U << 22)
 #define OPEN_CDSP_FEATURE_DENSE_PROBE (1U << 21)
 #define OPEN_CDSP_FEATURE_DENSE_K (1U << 20)
 #define OPEN_CDSP_FEATURE_MOE (1U << 19)
+/* Firmware 26+: N=1..4 dense/HC/MoE and packed Q4_0 dense (base 17). */
+#define OPEN_CDSP_FEATURE_MULTI_N (1U << 26)
+#define OPEN_CDSP_FEATURE_DENSE_Q40 (1U << 27)
 #define OPEN_CDSP_IOC_MOE _IOWR(OPEN_CDSP_IOC_MAGIC, 20, struct open_cdsp_moe)
 #define OPEN_CDSP_IOC_MAP_WEIGHTS _IOWR(OPEN_CDSP_IOC_MAGIC, 19, struct open_cdsp_map_req)
 

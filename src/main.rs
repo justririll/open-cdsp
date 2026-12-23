@@ -292,7 +292,7 @@ unsafe fn exec_cmd(
             }
             CMD_MAP_WINDOW => {
                 // Map a 4 MB (bit31=0) or 16 MB (bit31=1) 38-bit physical RAM chunk into VA 0x4000_0000+.
-                // a0 = pa_lo (aligned), a1 = pa_hi, a2 = slot (0..45 -> TLB slots 18..63) | (bit31 ? 16MB : 4MB).
+                // a0 = pa_lo (aligned), a1 = pa_hi, a2 = slot (0..DYN_TLB_SLOTS-1 -> TLB slots 19..63) | (bit31 ? 16MB : 4MB).
                 let is_16m = (a2 & 0x8000_0000) != 0;
                 let slot = a2 & 0x3F;
                 if slot >= DYN_TLB_SLOTS {
@@ -1009,6 +1009,7 @@ extern "C" fn rust_main() -> ! {
 
         // Initialize shared multi-thread WorkDesc and spawn HW threads 1..3 (4x HVX total).
         let w = &mut *(WORK_DESC_ADDR as *mut WorkDesc);
+        npusr::ocdsp_worker_ctl_init();
         w.ready_mask.store(1, Ordering::Release);
         w.epoch.store(0, Ordering::Release);
         w.done.store(0, Ordering::Release);
@@ -1035,7 +1036,7 @@ extern "C" fn rust_main() -> ! {
 
         let t = TELEM_ADDR as *mut Telemetry;
         write_volatile(&raw mut (*t).magic, MAGIC_CDSP);
-        write_volatile(&raw mut (*t).version, 25);
+        write_volatile(&raw mut (*t).version, 28);
         write_volatile(&raw mut (*t).htid, htid);
         write_volatile(&raw mut (*t).rev, rev);
         write_volatile(&raw mut (*t).syscfg, syscfg);

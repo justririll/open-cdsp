@@ -6,15 +6,15 @@ struct moe_block {
     int32_t bias[2];
     uint8_t pad[16];
 } __attribute__((aligned(64)));
-static struct moe_block moe_x_pair[2][256] __attribute__((aligned(128)));
+static struct moe_block moe_x_pair[4][256] __attribute__((aligned(128)));
 #define moe_x (moe_x_pair[moe_slot])
-static struct moe_block moe_y_pair[2][16] __attribute__((aligned(128)));
+static struct moe_block moe_y_pair[4][16] __attribute__((aligned(128)));
 #define moe_y (moe_y_pair[moe_slot])
-static float moe_prob_pair[2][8], moe_shared_pair[2];
+static float moe_prob_pair[4][8], moe_shared_pair[4];
 #define moe_prob (moe_prob_pair[moe_slot])
 __attribute__((noinline))
 void ocdsp_moe_select(uint32_t slot) {
-    moe_slot = (int)(slot & 1);
+    moe_slot = (int)(slot & 3);
 }
 
 static inline HVX_Vector moe_mul(HVX_Vector x, HVX_Vector y) {
@@ -283,8 +283,9 @@ static inline HVX_Vector moe_quant_pack8(HVX_Vector x, uint32_t ib,
 }
 
 static __attribute__((noinline)) void moe_quant_range(const float *x, struct moe_block *q, int first, int n, int prepare,
-                      const uint8_t *weights, int shared, uint32_t limit) {
+                      const uint8_t *weights, int shared, uint32_t limit, struct q40_kblock *kb) {
     x+=first*32; q+=first;
+    struct q40_kblock *kb_dst = kb ? kb : q40_kb;
     if (!prepare) {
         const HVX_Vector absmask = Q6_V_vsplat_R(0x7fffffff);
         const HVX_Vector signmask = Q6_V_vsplat_R(0x80000000u);
@@ -799,16 +800,16 @@ again:
         q->scale=moe_half(d);
         if (prepare && j < 64) {
             for (int k=0;k<4;k++)
-                q40_kb[j].x_pair[k]=((uint64_t)(uint32_t)q->x[k+4]<<32) | (uint32_t)q->x[k];
-            q40_kb[j].bias=-8*(sums[0]+sums[1]);
-            q40_kb[j].scale_u32=f32_bits(q->scale);
+                kb_dst[j].x_pair[k]=((uint64_t)(uint32_t)q->x[k+4]<<32) | (uint32_t)q->x[k];
+            kb_dst[j].bias=-8*(sums[0]+sums[1]);
+            kb_dst[j].scale_u32=f32_bits(q->scale);
         }
     }
 }
 
 static inline void moe_quant(const float *x, struct moe_block *q, int n, int prepare,
                              const uint8_t *weights, int shared, uint32_t limit) {
-    moe_quant_range(x,q,0,n,prepare,weights,shared,limit);
+    moe_quant_range(x,q,0,n,prepare,weights,shared,limit,NULL);
 }
 
 // Hyper-connection low-rank activation: out = unary(in * scale + bias).
@@ -962,6 +963,7 @@ struct moe_quant_task {
     const uint8_t *weights;
     uint32_t limit;
     int shared, tid;
+    struct moe_block *ydst;
 };
 
 static __attribute__((section(".kernels"))) void moe_quant_worker(void *arg) {
@@ -969,12 +971,13 @@ static __attribute__((section(".kernels"))) void moe_quant_worker(void *arg) {
     // Keep global block indices for the weight-row correction and q40_kb.
     if (t->pair) {
         int first=t->tid*4;
+        struct moe_block *yout = t->ydst ? t->ydst : moe_y;
         q40_swiglu_range(t->pair,t->tmp,t->limit,first,first+4);
-        moe_quant_range((const float *)t->tmp,moe_y,first,4,0,t->weights,t->shared,t->limit);
+        moe_quant_range((const float *)t->tmp,yout,first,4,0,t->weights,t->shared,t->limit,NULL);
     } else {
         // Only MoE needs the fixed-size Q4_0 activation cache.
         int count=t->limit ? t->limit/128 : 16;
-        moe_quant_range((const float *)t->tmp,moe_x,t->tid*count,count,!t->limit,NULL,0,0);
+        moe_quant_range((const float *)t->tmp,moe_x,t->tid*count,count,!t->limit,NULL,0,0,NULL);
     }
 }
 
@@ -982,10 +985,71 @@ static __attribute__((noinline)) void moe_quant_parallel(const HVX_Vector *pair,
                                int shared, uint32_t limit) {
     struct moe_quant_task tasks[4];
 #pragma clang loop unroll(disable)
-    for (int i=0;i<4;i++) tasks[i]=(struct moe_quant_task){pair,tmp,weights,limit,shared,i};
+    for (int i=0;i<4;i++) tasks[i]=(struct moe_quant_task){pair,tmp,weights,limit,shared,i,0};
     for (int i=1;i<4;i++) ocdsp_spawn_worker(i-1,moe_quant_worker,&tasks[i]);
     moe_quant_worker(tasks);
     for (int i=0;i<3;i++) ocdsp_join_worker(i);
+}
+
+// Multi-token prefill helpers: explicit VTCM activation/quantized buffers.
+// Detect whether a pointer lies in uncached VTCM (0x31000000..0x31800000).
+static inline int moe_in_vtcm(const void *p) {
+    uint32_t v = (uint32_t)(uintptr_t)p;
+    return v >= 0x31000000u && v < 0x31800000u;
+}
+// The vector path below stages scalar-heavy quantized metadata through the
+// cached static slots. Reading it with scalar loads directly from uncached
+// VTCM is roughly 4x slower on the live DSP.
+static struct moe_block moe_pf_q[64] __attribute__((aligned(128)));
+static struct q40_kblock moe_pf_kb[64] __attribute__((aligned(128)));
+static struct moe_block moe_pf_y[16] __attribute__((aligned(128)));
+struct moe_qprep_task { const float *x; struct moe_block *q; struct q40_kblock *kb; int tid, blocks; };
+static void moe_qprep_worker(void *arg) {
+    const struct moe_qprep_task *t = arg;
+    int n = t->blocks / 4;
+    moe_quant_range(t->x, t->q, t->tid * n, n, 1, NULL, 0, 0, t->kb);
+}
+static inline void moe_vcopy(void *dst, const void *src, uint32_t bytes) {
+    HVX_Vector *d = (HVX_Vector *)dst;
+    const HVX_Vector *s = (const HVX_Vector *)src;
+    for (uint32_t i = 0; i < bytes / 128u; i++) d[i] = s[i];
+    asm volatile("syncht" ::: "memory");
+}
+void ocdsp_moe_prepare_x(const float *x, struct moe_block *q, struct q40_kblock *kb, uint32_t blocks) {
+    struct moe_qprep_task tasks[4];
+    if (blocks == 64 && moe_in_vtcm(q) && moe_in_vtcm(kb)) {
+        for (int i=0;i<4;i++) tasks[i]=(struct moe_qprep_task){x,moe_pf_q,moe_pf_kb,i,64};
+        for (int i=1;i<4;i++) ocdsp_spawn_worker(i-1,moe_qprep_worker,&tasks[i]);
+        moe_qprep_worker(&tasks[0]);
+        for (int i=0;i<3;i++) ocdsp_join_worker(i);
+        moe_vcopy(q, moe_pf_q, 4096u);
+        moe_vcopy(kb, moe_pf_kb, 2560u);
+        return;
+    }
+    for (int i=0;i<4;i++) tasks[i]=(struct moe_qprep_task){x,q,kb,i,(int)blocks};
+    for (int i=1;i<4;i++) ocdsp_spawn_worker(i-1,moe_qprep_worker,&tasks[i]);
+    moe_qprep_worker(&tasks[0]);
+    for (int i=0;i<3;i++) ocdsp_join_worker(i);
+}
+void ocdsp_moe_stage_x(uint32_t slot, const void *xsrc, const void *kbsrc) {
+    slot &= 3u;
+    if (xsrc) moe_vcopy(moe_x_pair[slot], xsrc, 4096u);
+    if (kbsrc) moe_vcopy(q40_kb_pair[slot], kbsrc, 2560u);
+}
+void ocdsp_moe_stage_y(uint32_t slot, const void *ysrc) {
+    slot &= 3u;
+    moe_vcopy(moe_y_pair[slot], ysrc, 1024u);
+}
+void ocdsp_moe_activate_x(const HVX_Vector *pair, HVX_Vector *tmp, uint32_t limit,
+                          const uint8_t *weights, int shared, struct moe_block *ydst) {
+    struct moe_quant_task tasks[4];
+    struct moe_block *target = moe_in_vtcm(ydst) ? moe_pf_y : ydst;
+#pragma clang loop unroll(disable)
+    for (int i=0;i<4;i++) tasks[i]=(struct moe_quant_task){pair,tmp,weights,limit,shared,i,target};
+    for (int i=1;i<4;i++) ocdsp_spawn_worker(i-1,moe_quant_worker,&tasks[i]);
+    moe_quant_worker(&tasks[0]);
+    for (int i=0;i<3;i++) ocdsp_join_worker(i);
+    if (target != ydst) moe_vcopy(ydst, target, 1024u);
 }
 
 static inline HVX_Vector moe_add(HVX_Vector a, HVX_Vector b);
@@ -1359,7 +1423,8 @@ static inline HVX_Vector moe_mac(HVX_Vector acc, HVX_Vector x, HVX_Vector y) {
     return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(x,y),acc));
 }
 
-static void moe_q40(const HVX_Vector *w, HVX_Vector *out, int tid) {
+static void moe_q40(const HVX_Vector *w, HVX_Vector *out, int tid,
+                    const struct q40_kblock *kb) {
     for (int tile=2*tid;tile<2*tid+2;tile++) {
         HVX_Vector a[8]={0}, b[8]={0};
         for (int k=0;k<64;k+=8) {
@@ -1367,8 +1432,8 @@ static void moe_q40(const HVX_Vector *w, HVX_Vector *out, int tid) {
             for (int j=0;j<8;j++) {
                 const HVX_Vector *p=w+(tile*64+k+j)*9;
                 HVX_Vector da, db, sa, sb;
-                q40_kblock_dots(p+1,&q40_kb[k+j],Q6_V_vsplat_R(0x0f0f0f0f),&da,&db);
-                q40_kblock_scales(*p,q40_kb[k+j].scale_u32,Q6_V_vsplat_R(0x3c003c00),&sa,&sb);
+                q40_kblock_dots(p+1,&kb[k+j],Q6_V_vsplat_R(0x0f0f0f0f),&da,&db);
+                q40_kblock_scales(*p,kb[k+j].scale_u32,Q6_V_vsplat_R(0x3c003c00),&sa,&sb);
                 a[j]=moe_mac(a[j],Q6_Vsf_equals_Vw(da),sa);
                 b[j]=moe_mac(b[j],Q6_Vsf_equals_Vw(db),sb);
             }
@@ -1380,13 +1445,13 @@ static void moe_q40(const HVX_Vector *w, HVX_Vector *out, int tid) {
 
 static inline __attribute__((always_inline)) void moe_q40_j_row_n2(
         const HVX_Vector *w, int tile, int j, int rowh,
+        const struct q40_kblock * restrict kb0,
+        const struct q40_kblock * restrict kb1,
         HVX_Vector *o0, HVX_Vector *o1) {
     const HVX_Vector mask = Q6_V_vsplat_R(0x0f0f0f0f);
     const HVX_Vector one_hf = Q6_V_vsplat_R(0x3c003c00);
     HVX_Vector a0 = Q6_V_vzero(), a1 = Q6_V_vzero();
     HVX_Vector raw0 = a0, raw1 = a1;
-    const struct q40_kblock * restrict kb0 = q40_kb_pair[0];
-    const struct q40_kblock * restrict kb1 = q40_kb_pair[1];
     for (int kb = j; kb < 64; kb += 8) {
         const HVX_Vector *p = w + (tile * 64 + kb) * 9;
         const struct q40_kblock *ka = &kb0[kb];
@@ -1432,14 +1497,16 @@ static inline __attribute__((always_inline)) void moe_q40_j_row_n2(
 
 static inline __attribute__((always_inline)) void moe_q40_tile_stream_n2(
         const HVX_Vector *w, int tile, int rowh,
+        const struct q40_kblock * restrict kb0,
+        const struct q40_kblock * restrict kb1,
         HVX_Vector *out0, HVX_Vector *out1) {
     HVX_Vector q01_0 = Q6_V_vzero(), q01_1 = Q6_V_vzero();
     HVX_Vector p2_0 = Q6_V_vzero(), p2_1 = Q6_V_vzero();
 #pragma clang loop unroll(disable)
     for (int t = 0; t < 4; ++t) {
         HVX_Vector x0j, x1j, x0k, x1k;
-        moe_q40_j_row_n2(w, tile, t, rowh, &x0j, &x1j);
-        moe_q40_j_row_n2(w, tile, t + 4, rowh, &x0k, &x1k);
+        moe_q40_j_row_n2(w, tile, t, rowh, kb0, kb1, &x0j, &x1j);
+        moe_q40_j_row_n2(w, tile, t + 4, rowh, kb0, kb1, &x0k, &x1k);
         HVX_Vector p0 = Q6_Vqf32_vadd_Vqf32Vqf32(x0j, x0k);
         HVX_Vector p1 = Q6_Vqf32_vadd_Vqf32Vqf32(x1j, x1k);
         if (t == 0) {
@@ -1459,10 +1526,12 @@ static inline __attribute__((always_inline)) void moe_q40_tile_stream_n2(
 }
 
 static __attribute__((noinline)) void moe_q40_n2(
-        const HVX_Vector *w, HVX_Vector *out0, HVX_Vector *out1, int tid) {
+        const HVX_Vector *w, HVX_Vector *out0, HVX_Vector *out1, int tid,
+        const struct q40_kblock * restrict kb0,
+        const struct q40_kblock * restrict kb1) {
     for (int tile = 2 * tid; tile < 2 * tid + 2; tile++) {
-        moe_q40_tile_stream_n2(w, tile, 0, out0, out1);
-        moe_q40_tile_stream_n2(w, tile, 1, out0, out1);
+        moe_q40_tile_stream_n2(w, tile, 0, kb0, kb1, out0, out1);
+        moe_q40_tile_stream_n2(w, tile, 1, kb0, kb1, out0, out1);
     }
 }
 
@@ -1539,9 +1608,17 @@ static __attribute__((noinline)) HVX_Vector moe_router_half(
     return moe_reduce8(a);
 }
 
-struct moe_task { const HVX_Vector *w; HVX_Vector *out; const float *x; int op, tid; };
+struct moe_task {
+    const HVX_Vector *w;
+    HVX_Vector *out;
+    const float *x;
+    int op, tid;
+    const struct moe_block *xb;
+    const struct q40_kblock *kb;
+};
 static void moe_worker(void *arg) {
     const struct moe_task *t=arg;
+    const struct moe_block *xb = t->xb ? t->xb : moe_x;
     if (t->op==0) {
         const HVX_Vector *w=t->w+t->tid*2048;
         HVX_Vector a[8]={0}, b[8]={0};
@@ -1560,20 +1637,22 @@ static void moe_worker(void *arg) {
         t->out[t->tid]=moe_reduce8(a);
         t->out[t->tid+4]=moe_reduce8(b);
     } else if (t->op==1) {
-        moe_q40(t->w,t->out,t->tid);
+        moe_q40(t->w,t->out,t->tid,t->kb ? t->kb : q40_kb);
     } else if (t->op>=256) {
         const int blocks=(t->op>>8)&255, groups=t->op>>16, fmt=t->op&255;
-        if (fmt==9) moe_q6k_53_multi(t->w,moe_x,blocks,groups,t->tid,t->out);
+        if (fmt==2) moe_q40(t->w,t->out,t->tid,t->kb ? t->kb : q40_kb);
+        else if (fmt==9) moe_q6k_53_multi(t->w,xb,blocks,groups,t->tid,t->out);
         else if (fmt==1) for (int i=t->tid;i<groups;i+=4)
-            t->out[i]=moe_q6k(t->w+i*69*blocks,moe_x,blocks,5);
-        else moe_down4_multi(t->w,moe_x,blocks,groups,t->tid,t->out);
+            t->out[i]=moe_q6k(t->w+i*69*blocks,xb,blocks,5);
+        else moe_down4_multi(t->w,xb,blocks,groups,t->tid,t->out);
     } else if (t->op==2) {
-        moe_down4_multi(t->w,moe_x,8,16,t->tid,t->out);
+        moe_down4_multi(t->w,xb,8,16,t->tid,t->out);
     } else if (t->op==3) {
-        moe_down4_multi(t->w,moe_y,2,64,t->tid,t->out);
+        moe_down4_multi(t->w, t->xb ? t->xb : moe_y, 2,64,t->tid,t->out);
     } else if (t->op==4) {
+        const struct moe_block *yb = t->xb ? t->xb : moe_y;
         for (int i=t->tid;i<64;i+=4)
-            t->out[i]=moe_q6k(t->w+i*160,moe_y,2,16);
+            t->out[i]=moe_q6k(t->w+i*160,yb,2,16);
     } else if (t->op==5 || t->op==6) {
         const int half=t->op-5;
         t->out[t->tid+4*half]=moe_router_half(
@@ -1583,7 +1662,17 @@ static void moe_worker(void *arg) {
 
 void ocdsp_moe_matrix(int op, const HVX_Vector *w, HVX_Vector *out, const float *x) {
     struct moe_task tasks[4];
-    for (int i=0;i<4;i++) tasks[i]=(struct moe_task){w,out,x,op,i};
+    for (int i=0;i<4;i++) tasks[i]=(struct moe_task){w,out,x,op,i,0,0};
+    for (int i=1;i<4;i++) ocdsp_spawn_worker(i-1,moe_worker,&tasks[i]);
+    moe_worker(tasks);
+    for (int i=0;i<3;i++) ocdsp_join_worker(i);
+}
+void ocdsp_moe_matrix_x(int op, const HVX_Vector *w, HVX_Vector *out, const float *x,
+                        const void *xb, const void *kb) {
+    struct moe_task tasks[4];
+    for (int i=0;i<4;i++)
+        tasks[i]=(struct moe_task){w,out,x,op,i,(const struct moe_block *)xb,
+                                   (const struct q40_kblock *)kb};
     for (int i=1;i<4;i++) ocdsp_spawn_worker(i-1,moe_worker,&tasks[i]);
     moe_worker(tasks);
     for (int i=0;i<3;i++) ocdsp_join_worker(i);
@@ -1593,34 +1682,44 @@ struct moe_task_n2 {
     const HVX_Vector *w;
     HVX_Vector *out0, *out1;
     const float *x0, *x1;
-    int op, tid;
+    int op, tid, s0, s1;
+    const struct moe_block *xb0, *xb1;
+    const struct q40_kblock *kb0, *kb1;
 };
 static void moe_worker_n2(void *arg) {
     const struct moe_task_n2 *t=arg;
+    const struct moe_block *mx0 = t->xb0 ? t->xb0 : moe_x_pair[t->s0];
+    const struct moe_block *mx1 = t->xb1 ? t->xb1 : moe_x_pair[t->s1];
     if (t->op==0) {
         moe_router_half_n2(t->w+t->tid*2048, t->x0, t->x1,
                            &t->out0[t->tid], &t->out1[t->tid]);
     } else if (t->op==1) {
-        moe_q40_n2(t->w,t->out0,t->out1,t->tid);
+        moe_q40_n2(t->w,t->out0,t->out1,t->tid,
+                   t->kb0 ? t->kb0 : q40_kb_pair[t->s0],
+                   t->kb1 ? t->kb1 : q40_kb_pair[t->s1]);
     } else if (t->op>=256) {
         const int blocks=(t->op>>8)&255, groups=t->op>>16, fmt=t->op&255;
-        if (fmt==9) moe_q6k_53_multi_n2(t->w,moe_x_pair[0],moe_x_pair[1],
+        if (fmt==9) moe_q6k_53_multi_n2(t->w,mx0,mx1,
                                         blocks,groups,t->tid,t->out0,t->out1);
         else if (fmt==1) for (int i=t->tid;i<groups;i+=4) {
-            t->out0[i]=moe_q6k(t->w+i*69*blocks,moe_x_pair[0],blocks,5);
-            t->out1[i]=moe_q6k(t->w+i*69*blocks,moe_x_pair[1],blocks,5);
-        } else moe_down4_multi_n2(t->w,moe_x_pair[0],moe_x_pair[1],
+            t->out0[i]=moe_q6k(t->w+i*69*blocks,mx0,blocks,5);
+            t->out1[i]=moe_q6k(t->w+i*69*blocks,mx1,blocks,5);
+        } else moe_down4_multi_n2(t->w,mx0,mx1,
                                   blocks,groups,t->tid,t->out0,t->out1);
     } else if (t->op==2) {
-        moe_down4_multi_n2(t->w,moe_x_pair[0],moe_x_pair[1],
+        moe_down4_multi_n2(t->w,mx0,mx1,
                            8,16,t->tid,t->out0,t->out1);
     } else if (t->op==3) {
-        moe_down4_multi_n2(t->w,moe_y_pair[0],moe_y_pair[1],
+        moe_down4_multi_n2(t->w,
+                           t->xb0 ? t->xb0 : moe_y_pair[t->s0],
+                           t->xb1 ? t->xb1 : moe_y_pair[t->s1],
                            2,64,t->tid,t->out0,t->out1);
     } else if (t->op==4) {
+        const struct moe_block *y0 = t->xb0 ? t->xb0 : moe_y_pair[t->s0];
+        const struct moe_block *y1 = t->xb1 ? t->xb1 : moe_y_pair[t->s1];
         for (int i=t->tid;i<64;i+=4) {
-            t->out0[i]=moe_q6k(t->w+i*160,moe_y_pair[0],2,16);
-            t->out1[i]=moe_q6k(t->w+i*160,moe_y_pair[1],2,16);
+            t->out0[i]=moe_q6k(t->w+i*160,y0,2,16);
+            t->out1[i]=moe_q6k(t->w+i*160,y1,2,16);
         }
     } else if (t->op==5 || t->op==6) {
         const int half=t->op-5;
@@ -1628,14 +1727,35 @@ static void moe_worker_n2(void *arg) {
                            &t->out0[t->tid+4*half], &t->out1[t->tid+4*half]);
     }
 }
-void ocdsp_moe_matrix_n2(int op, const HVX_Vector *w,
-                         HVX_Vector *out0, HVX_Vector *out1,
-                         const float *x0, const float *x1) {
+void ocdsp_moe_matrix_n2_slots(int op, const HVX_Vector *w,
+                               HVX_Vector *out0, HVX_Vector *out1,
+                               const float *x0, const float *x1,
+                               int s0, int s1) {
     struct moe_task_n2 tasks[4];
-    for (int i=0;i<4;i++) tasks[i]=(struct moe_task_n2){w,out0,out1,x0,x1,op,i};
+    for (int i=0;i<4;i++)
+        tasks[i]=(struct moe_task_n2){w,out0,out1,x0,x1,op,i,s0,s1,0,0,0,0};
     for (int i=1;i<4;i++) ocdsp_spawn_worker(i-1,moe_worker_n2,&tasks[i]);
     moe_worker_n2(tasks);
     for (int i=0;i<3;i++) ocdsp_join_worker(i);
+}
+void ocdsp_moe_matrix_n2_x(int op, const HVX_Vector *w,
+                           HVX_Vector *out0, HVX_Vector *out1,
+                           const float *x0, const float *x1,
+                           const void *xb0, const void *xb1,
+                           const void *kb0, const void *kb1) {
+    struct moe_task_n2 tasks[4];
+    for (int i=0;i<4;i++)
+        tasks[i]=(struct moe_task_n2){w,out0,out1,x0,x1,op,i,0,0,
+            (const struct moe_block *)xb0, (const struct moe_block *)xb1,
+            (const struct q40_kblock *)kb0, (const struct q40_kblock *)kb1};
+    for (int i=1;i<4;i++) ocdsp_spawn_worker(i-1,moe_worker_n2,&tasks[i]);
+    moe_worker_n2(tasks);
+    for (int i=0;i<3;i++) ocdsp_join_worker(i);
+}
+void ocdsp_moe_matrix_n2(int op, const HVX_Vector *w,
+                         HVX_Vector *out0, HVX_Vector *out1,
+                         const float *x0, const float *x1) {
+    ocdsp_moe_matrix_n2_slots(op,w,out0,out1,x0,x1,0,1);
 }
 
 // HC tail chunk: four 32-row tiles, one per worker, plus the 32-row inject
@@ -1713,37 +1833,54 @@ void ocdsp_dense_prepare(const float *x, uint32_t cols) {
     moe_quant_parallel(NULL,(HVX_Vector *)x,NULL,0,cols);
 }
 
-void ocdsp_moe_route(const float *x, const HVX_Vector *logits, const HVX_Vector *gate, uint32_t *ids) {
+void ocdsp_moe_route_x(const float *x, const HVX_Vector *logits, const HVX_Vector *gate,
+                       uint32_t *ids, float *shared_out, float *prob_out) {
     float scores[257] __attribute__((aligned(128)));
     for (int i=0;i<8;i++) ((HVX_Vector *)scores)[i]=logits[i];
     HVX_Vector acc=Q6_V_vzero();
     for (int i=0;i<64;i++)
         acc=Q6_Vqf32_vadd_Vqf32Vqf32(acc,Q6_Vqf32_vmpy_VsfVsf(((const HVX_Vector *)x)[i],gate[i]));
     float dot=hvx_hsum_qf32(acc);
-    moe_shared_pair[moe_slot]=1.f/(1.f+fast_expf(-dot));
+    *shared_out=1.f/(1.f+fast_expf(-dot));
     float sum=0;
     for (int j=0;j<8;j++) {
         unsigned best=0;
         for (unsigned i=1;i<256;i++) if (scores[i]>scores[best]) best=i;
         ids[j]=best;
         if (!j) scores[256]=scores[best];
-        moe_prob[j]=fast_expf(scores[best]-scores[256]);
-        sum+=moe_prob[j];
+        prob_out[j]=fast_expf(scores[best]-scores[256]);
+        sum+=prob_out[j];
         scores[best]=-3.4e38f;
     }
-    for (int j=0;j<8;j++) moe_prob[j]/=sum;
+    for (int j=0;j<8;j++) prob_out[j]/=sum;
+}
+void ocdsp_moe_route(const float *x, const HVX_Vector *logits, const HVX_Vector *gate, uint32_t *ids) {
+    float sh;
+    float pr[8];
+    ocdsp_moe_route_x(x, logits, gate, ids, &sh, pr);
+    moe_shared_pair[moe_slot]=sh;
+    for (int j=0;j<8;j++) moe_prob[j]=pr[j];
 }
 
 void ocdsp_moe_activate(const HVX_Vector *pair, HVX_Vector *tmp, uint32_t limit, const uint8_t *weights, int shared) {
     moe_quant_parallel(pair,tmp,weights,shared,limit);
 }
 
-void ocdsp_moe_accum(const HVX_Vector *down, HVX_Vector *out, int route) {
-    HVX_Vector scale=moe_splat(route<0 ? moe_shared_pair[moe_slot] : moe_prob[route]);
+void ocdsp_moe_accum_scale_bits(const HVX_Vector *down, HVX_Vector *out,
+                                uint32_t scale_bits, int accumulate) {
+    HVX_Vector s=Q6_V_vsplat_R((int)scale_bits);
     for (int j=0;j<64;j++) {
-        HVX_Vector v=moe_mul(down[j],scale);
-        out[j]=route<0 ? v : Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(out[j],v));
+        HVX_Vector v=moe_mul(down[j],s);
+        out[j]=accumulate ? Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(out[j],v)) : v;
     }
+}
+void ocdsp_moe_accum_scale(const HVX_Vector *down, HVX_Vector *out, float scale, int accumulate) {
+    union { float f; uint32_t u; } su = { scale };
+    ocdsp_moe_accum_scale_bits(down, out, su.u, accumulate);
+}
+void ocdsp_moe_accum(const HVX_Vector *down, HVX_Vector *out, int route) {
+    ocdsp_moe_accum_scale(down, out,
+        route<0 ? moe_shared_pair[moe_slot] : moe_prob[route], route>=0);
 }
 
 // Called only by diagnostic firmware. Copy the completed tensors within VTCM.
@@ -1770,3 +1907,5 @@ void ocdsp_moe_inject(const HVX_Vector *src, unsigned mode) {
     }
 }
 #endif
+
+#include "hmx_prefill.h"

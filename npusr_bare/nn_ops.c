@@ -1289,7 +1289,7 @@ struct q40_kblock {
 };
 
 static int moe_slot;
-static struct q40_kblock q40_kb_pair[2][64] __attribute__((aligned(64)));
+static struct q40_kblock q40_kb_pair[4][64] __attribute__((aligned(64)));
 #define q40_kb (q40_kb_pair[moe_slot])
 
 // Alignment constraints:

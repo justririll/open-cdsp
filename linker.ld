@@ -40,9 +40,9 @@ SECTIONS
         *(.npusr_rust .npusr_rust.*)
         *(.npusr_rodata .npusr_rodata.*)
     } :npusr
-    ASSERT(SIZEOF(.npusr) <= 0x30000, "npusr code exceeds mapped 192 KB pages")
+    ASSERT(SIZEOF(.npusr) <= 0x40000, "npusr code exceeds mapped 256 KB pages")
 
-    . = 0x8b960000;
+    . = 0x8b970000;
     .npusr_data : ALIGN(0x1000) {
         *(.got .got.plt .got.*)
         __npusr_bss_start = .;
@@ -51,7 +51,7 @@ SECTIONS
     } :npusr_data
     ASSERT(SIZEOF(.npusr_data) <= 0x20000, "npusr data/bss exceeds mapped 128 KB pages")
 
-    . = 0x8b980000;
+    . = 0x8b990000;
     .fsr : ALIGN(0x1000) {
         *(.fsr)
         *fsr_lite.o(.text* .rodata*)

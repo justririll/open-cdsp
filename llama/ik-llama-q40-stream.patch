@@ -1,6 +1,6 @@
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -3236,6 +3236,13 @@
+@@ -3236,6 +3236,14 @@
      atomic_int current_chunk; // currently processing chunk during mul_mat, shared between all the threads
  
      enum ggml_status ec;
@@ -10,11 +10,43 @@
 +    int moe_verify_at;
 +    float moe_ref[2048];
 +    float cdsp_gate[512], cdsp_down[2048];
++    int cdsp_hc_ok, cdsp_dense_ok;
 +#endif
  };
  
  struct ggml_compute_state {
-@@ -19576,7 +19583,7 @@
+@@ -5148,10 +5156,16 @@
+ }
+ 
+ #ifdef GGML_USE_OPENMP
++extern int open_cdsp_sleep_barrier_cfg(void);
++extern void open_cdsp_sleep_barrier(int ith, int nth);
+ static void ggml_barrier(struct ggml_compute_state_shared * shared) {
+     if (shared->n_threads == 1) {
+         return;
+     }
++    if (open_cdsp_sleep_barrier_cfg()) {
++        open_cdsp_sleep_barrier(0, shared->n_threads);
++        return;
++    }
+     if (shared && shared->n_batch > 32) {
+         ggml_barrier_impl(shared);
+         return;
+@@ -5159,7 +5173,13 @@
+     #pragma omp barrier
+ }
+ #else
++extern int open_cdsp_sleep_barrier_cfg(void);
++extern void open_cdsp_sleep_barrier(int ith, int nth);
+ static void ggml_barrier(struct ggml_compute_state_shared * shared) {
++    if (shared->n_threads > 1 && open_cdsp_sleep_barrier_cfg()) {
++        open_cdsp_sleep_barrier(0, shared->n_threads);
++        return;
++    }
+     ggml_barrier_impl(shared);
+ }
+ #endif
+@@ -19576,7 +19596,7 @@
  
  static void ggml_compute_forward_mul_mat_id(
          const struct ggml_compute_params * params,
@@ -23,7 +55,7 @@
  
      const struct ggml_tensor * src0 = dst->src[0];
      const struct ggml_tensor * src1 = dst->src[1];
-@@ -19607,7 +19614,7 @@
+@@ -19607,7 +19627,7 @@
      GGML_ASSERT(nb1 <= nb2);
      GGML_ASSERT(nb2 <= nb3);
  
@@ -32,7 +64,7 @@
          if (ith == 0) open_cdsp_last_err = open_cdsp_mul_mat_id_run(src0, src1, ids, dst);
          ggml_barrier(params->shared);
          if (open_cdsp_last_err == 0) {
-@@ -28771,6 +28778,316 @@
+@@ -28771,6 +28791,319 @@
  
  /////////////////////////////////
  
@@ -285,7 +317,10 @@
 +extern int open_cdsp_dense_pair(struct ggml_tensor *, struct ggml_tensor *);
 +extern int open_cdsp_moe_layer(struct ggml_tensor *const *nodes, float *result);
 +extern int open_cdsp_hc_try(const struct ggml_cgraph *cgraph, int i, int *last);
++extern int open_cdsp_hc_super_try(const struct ggml_cgraph *cgraph, int i, int *last);
 +extern void open_cdsp_graph_report(uint64_t idx);
++extern int open_cdsp_max_n(void);
++extern int open_cdsp_prefill_rows_ok(int nrows);
 +
 +static int cdsp_whole_moe(const struct ggml_cgraph *g, int start) {
 +    if (!g || start+18 >= g->n_nodes) return -1;
@@ -311,7 +346,7 @@
 +    const struct ggml_tensor *x = n[0]->src[1];
 +    const struct ggml_tensor *res = n[end];
 +    if (!x || x->type != GGML_TYPE_F32 || x->ne[0] != 2048 ||
-+        (ggml_nrows(x)!=1 && ggml_nrows(x)!=2) || x->ne[2]!=1 || x->ne[3]!=1 ||
++        !open_cdsp_prefill_rows_ok(ggml_nrows(x)) || x->ne[2]!=1 || x->ne[3]!=1 ||
 +        !ggml_is_contiguous(x) || res->type != GGML_TYPE_F32 ||
 +        res->ne[0] != 2048 || ggml_nrows(res) != ggml_nrows(x) ||
 +        ggml_nelements(res) != 2048*ggml_nrows(x) || !ggml_is_contiguous(res) ||
@@ -349,29 +384,41 @@
  static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * tensor,
          const struct ggml_cgraph * cgraph, int i) {
  
-@@ -28786,6 +29103,75 @@
+@@ -28786,6 +29119,85 @@
  
      const bool fusion = true;
  
 +#if GGML_USE_IQK_MULMAT && defined(__aarch64__)
-+    if (tensor->op == GGML_OP_MUL_MAT && cgraph && (ggml_nrows(tensor)==1 || ggml_nrows(tensor)==2) &&
-+        tensor->src[0] && tensor->ne[0]==256 && (tensor->ne[1]==1 || tensor->ne[1]==2) &&
++    if (tensor->op == GGML_OP_FUSED_RMS_NORM && cgraph && open_cdsp_prefill_rows_ok(ggml_nrows(tensor)) &&
++        getenv("OPEN_CDSP_HC_SUPER")) {
++        int super_last = 0;
++        if (!params->ith) {
++            params->shared->cdsp_hc_ok = open_cdsp_hc_super_try(cgraph, i, &super_last);
++            params->shared->cdsp_index = super_last;
++        }
++        ggml_barrier(params->shared);
++        const int super_done = params->shared->cdsp_hc_ok;
++        const int super_end = params->shared->cdsp_index;
++        if (super_done) return super_end;
++    }
++    if (tensor->op == GGML_OP_MUL_MAT && cgraph && open_cdsp_prefill_rows_ok(ggml_nrows(tensor)) &&
++        tensor->src[0] && tensor->ne[0]==256 && tensor->ne[1] >= 1 &&
 +        tensor->src[0]->ne[0]==8192 && tensor->src[0]->ne[1]==256 &&
 +        getenv("OPEN_CDSP_HC_FUSED")) {
 +        int hc_last = 0;
 +        if (!params->ith) {
-+            params->shared->cdsp_pair_ok = open_cdsp_hc_try(cgraph, i, &hc_last);
++            params->shared->cdsp_hc_ok = open_cdsp_hc_try(cgraph, i, &hc_last);
 +            params->shared->cdsp_index = hc_last;
 +        }
 +        ggml_barrier(params->shared);
-+        const int hc_done = params->shared->cdsp_pair_ok;
++        const int hc_done = params->shared->cdsp_hc_ok;
 +        const int hc_end = params->shared->cdsp_index;
-+        ggml_barrier(params->shared);
 +        if (hc_done) return hc_end;
 +    }
-+    if (tensor->op == GGML_OP_MUL_MAT && (ggml_nrows(tensor)==1 || ggml_nrows(tensor)==2) && cgraph &&
++    if (tensor->op == GGML_OP_MUL_MAT && open_cdsp_prefill_rows_ok(ggml_nrows(tensor)) && cgraph &&
 +        (tensor->src[0]->type==GGML_TYPE_Q4_K || tensor->src[0]->type==GGML_TYPE_Q6_K ||
-+         tensor->src[0]->type==GGML_TYPE_BF16) && getenv("OPEN_CDSP_DENSE_WIDE")) {
++         tensor->src[0]->type==GGML_TYPE_BF16 || tensor->src[0]->type==GGML_TYPE_Q4_0) &&
++        getenv("OPEN_CDSP_DENSE_WIDE")) {
 +        struct ggml_tensor *group[5]={tensor};
 +        int count=1, last=i;
 +        for (int j=i+1;j<cgraph->n_nodes && count<5;j++) {
@@ -382,13 +429,12 @@
 +            group[count++]=next;
 +            last=j;
 +        }
-+        if (!params->ith) params->shared->cdsp_pair_ok = !open_cdsp_dense_group(group,count);
++        if (!params->ith) params->shared->cdsp_dense_ok = !open_cdsp_dense_group(group,count);
 +        ggml_barrier(params->shared);
-+        const int handled = params->shared->cdsp_pair_ok;
-+        ggml_barrier(params->shared);
++        const int handled = params->shared->cdsp_dense_ok;
 +        if (handled) return last;
 +    }
-+    if (tensor->op == GGML_OP_MUL_MAT && tensor->ne[0]>=4096 && (ggml_nrows(tensor)==1 || ggml_nrows(tensor)==2) &&
++    if (tensor->op == GGML_OP_MUL_MAT && tensor->ne[0]>=4096 && open_cdsp_prefill_rows_ok(ggml_nrows(tensor)) &&
 +        cgraph && i+1<cgraph->n_nodes && getenv("OPEN_CDSP_DENSE_K")) {
 +        int next=i+1;
 +        // A view of the second weight can separate QKV from the gate.
@@ -401,11 +447,10 @@
 +            if (!params->ith) params->shared->cdsp_pair_ok = !open_cdsp_dense_pair(tensor,cgraph->nodes[next]);
 +            ggml_barrier(params->shared);
 +            const int paired = params->shared->cdsp_pair_ok;
-+            ggml_barrier(params->shared);
 +            if (paired) return next;
 +        }
 +    }
-+    if (tensor->op == GGML_OP_MUL_MAT && tensor->ne[0] == 256 && (ggml_nrows(tensor)==1 || ggml_nrows(tensor)==2) &&
++    if (tensor->op == GGML_OP_MUL_MAT && tensor->ne[0] == 256 && open_cdsp_prefill_rows_ok(ggml_nrows(tensor)) &&
 +        getenv("OPEN_CDSP_MOE_CACHE")) {
 +        const int moe_end = cdsp_whole_moe(cgraph,i);
 +        if (moe_end >= 0) {
@@ -425,7 +470,7 @@
      switch (tensor->op) {
          case GGML_OP_REDUCE:
              {
-@@ -28977,18 +29363,36 @@
+@@ -28977,18 +29389,36 @@
              } break;
          case GGML_OP_MUL_MAT:
              {
@@ -463,7 +508,7 @@
                  ggml_compute_forward_mul_mat_up_gate(params, tensor);
              } break;
          case GGML_OP_OUT_PROD:
-@@ -31318,7 +31722,46 @@
+@@ -31318,7 +31748,46 @@
      return n_tasks;
  }
  
@@ -510,7 +555,7 @@
      if (n_threads <= 0) {
          n_threads = GGML_DEFAULT_N_THREADS;
      }
-@@ -31558,6 +32001,9 @@
+@@ -31558,6 +32027,9 @@
      cplan.n_threads = MIN(max_tasks, n_threads);
      cplan.work_size = work_size;
      cplan.work_data = NULL;
@@ -520,7 +565,7 @@
  
      return cplan;
  }
-@@ -31584,18 +32030,41 @@
+@@ -31584,18 +32056,41 @@
      int64_t t_eval  = 0;
  #endif
  
@@ -562,7 +607,7 @@
          if (ik_op_prof && params.ith == 0) {
              ik_op_us[ik_op] += ggml_time_us() - ik_t0;
              ik_op_cnt[ik_op]++;
-@@ -31616,10 +32085,67 @@
+@@ -31616,10 +32111,67 @@
  
          ggml_barrier(state->shared);
  
@@ -630,7 +675,7 @@
  #if IK_PRINT_TIMING
      int64_t t_end = ggml_time_us();
      if (state->ith == 0) printf("ggml_barrier(...): %d us\n", (int)(t_end - t_start - t_eval));
-@@ -31635,6 +32161,10 @@
+@@ -31635,6 +32187,10 @@
  static int32_t g_hc_aff[GGML_HC_MAX_AFFINITY];
  
  enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
@@ -641,7 +686,7 @@
      GGML_ASSERT(cplan);
      GGML_ASSERT(cplan->n_threads > 0);
      GGML_ASSERT(cplan->work_size == 0 || cplan->work_data != NULL);
-@@ -31660,6 +32190,9 @@
+@@ -31660,6 +32216,9 @@
          /*.abort_callback_data     =*/ NULL,
          /*.current_chunk           =*/ 0,
          /*.ec                      =*/ GGML_STATUS_SUCCESS,
@@ -651,7 +696,7 @@
      };
  
  #ifdef GGML_USE_OPENMP
-@@ -31741,6 +32274,13 @@
+@@ -31741,6 +32300,13 @@
      }
  #endif
  
